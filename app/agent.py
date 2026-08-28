@@ -183,12 +183,12 @@ def stream_chat_message(base_url: str, api_key: str, payload: dict[str, Any], on
             if (
                 index not in preparing_file_calls
                 and current["id"]
-                and current["function"]["name"] == "workspace_write"
+                and current["function"]["name"] in ("workspace_write", "workspace_edit")
             ):
                 preparing_file_calls.add(index)
                 on_event({
                     "type": "local_tool_prepare", "id": current["id"],
-                    "tool": "workspace_write",
+                    "tool": current["function"]["name"],
                 })
     finish_thinking()
     if not received:
@@ -292,10 +292,11 @@ SYSTEM_PROMPT = """你是 SSH 终端内的运维 Agent，正在用户已经连�
 需要最新信息、外部文档或你不确定的公开资料时，调用 web_search。用户给出网页或 GitHub 链接、需要阅读项目说明，或要从搜索结果继续查看页面时，调用 web_fetch；可继续打开其 links 中的 URL，直到获得完成任务所需的信息。不要用 execute_command 代替网页读取或在线搜索。
 部署 GitHub 项目时，应先用 web_fetch 阅读项目主页及其 README/安装文档，再检查远程主机环境并执行部署；不要凭项目名称猜测部署命令。
 命令由非交互 shell 独立执行；工作目录、环境变量不会在两次调用间保留，需要在同一条命令中显式 cd 或设置变量。
-本机文件默认只能通过 workspace_list、workspace_read、workspace_write 访问当前服务器独立的 workspace 目录，工具路径始终相对于该目录，不要尝试访问其他本机目录。
+本机文件默认只能通过 workspace_list、workspace_read、workspace_write、workspace_edit 访问当前服务器独立的 workspace 目录，工具路径始终相对于该目录，不要尝试访问其他本机目录。读取大文件或需要定位行号时，用 workspace_read 的 offset/limit 分页读取；修改已有文件优先用 workspace_edit 做精确替换，避免整文件重写。
 当用户明确要求“初始化主机”“初始化 Agent 工作环境”或刷新主机资料时，调用 initialize_host_workspace。该工具会采集当前主机的基本信息、运行服务、容器和监听端口，并在当前主机 workspace 中创建或更新 AGENTS.md；不要用 workspace_write 自行替代它。
 需要在本机 workspace 与当前远程主机之间传输单个文件时使用 sftp_transfer；上传和下载都必须明确本地相对路径与远端文件路径。不要用 execute_command 猜测或访问本机文件。
-每个服务器独立 workspace 的上一级是共享 workspace 根目录，其中的文件不会随单台服务器的 workspace 一起删除。只有当用户在当前消息中明确要求访问共享 workspace 根目录、使用其中的公共文件或把文件持久保存到那里时，才可调用 workspace_root_list、workspace_root_read、workspace_root_write 或 workspace_root_sftp_transfer。不要主动建议或试探访问；调用后应用还会向用户请求本次任务的访问权限，拒绝后不要重试。
+修改远程主机上的较大文件，或需要精确局部修改远端配置时，可先用 sftp_transfer 把文件下载到 workspace，用 workspace_read 分页查看、workspace_edit 精确修改，再用 sftp_transfer 设置 overwrite=true 上传覆盖远端原文件；这比在终端里用 sed/echo 拼接改写更可靠。
+每个服务器独立 workspace 的上一级是共享 workspace 根目录，其中的文件不会随单台服务器的 workspace 一起删除。只有当用户在当前消息中明确要求访问共享 workspace 根目录、使用其中的公共文件或把文件持久保存到那里时，才可调用 workspace_root_list、workspace_root_read、workspace_root_write、workspace_root_edit 或 workspace_root_sftp_transfer。不要主动建议或试探访问；调用后应用还会向用户请求本次任务的访问权限，拒绝后不要重试。
 安装或部署任务可能耗时较长，应使用非交互参数，并尽量把同一阶段的相关检查或操作合并在一条可靠的 shell 命令中，避免反复执行相同检查。命令超时后先判断任务是否可能仍在后台运行，再决定如何验证或继续。
 不要虚构执行结果。危险或不可逆操作只有在用户明确要求时才执行。
 最终用简洁中文说明已完成的工作、关键结果和任何未解决问题。"""
@@ -349,9 +350,11 @@ TOOLS = [{"type": "function", "function": {
     }},
 }}, {"type": "function", "function": {
     "name": "workspace_read",
-    "description": "读取本机 workspace 中不超过 256 KiB 的 UTF-8 文本文件。",
+    "description": "读取本机 workspace 中的 UTF-8 文本文件。不传 offset/limit 时返回不超过 256 KiB 的完整原文；传入后按行分页返回带“行号+Tab”前缀的内容，可读取大文件。行号前缀和截断标记不属于文件内容。",
     "parameters": {"type": "object", "properties": {
         "path": {"type": "string", "description": "相对于 workspace 的文件路径"},
+        "offset": {"type": "integer", "description": "起始行号，从 1 开始", "minimum": 1},
+        "limit": {"type": "integer", "description": "读取行数，默认 500，最大 2000", "minimum": 1, "maximum": 2000},
     }, "required": ["path"]},
 }}, {"type": "function", "function": {
     "name": "workspace_write",
@@ -361,6 +364,15 @@ TOOLS = [{"type": "function", "function": {
         "content": {"type": "string", "description": "完整文件内容"},
         "overwrite": {"type": "boolean", "description": "是否覆盖已有文件，默认 false"},
     }, "required": ["path", "content"]},
+}}, {"type": "function", "function": {
+    "name": "workspace_edit",
+    "description": "精确编辑本机 workspace 中的 UTF-8 文本文件：用 new_string 替换与 old_string 完全一致的内容（含缩进与换行），不受 256 KiB 限制。old_string 默认必须唯一；多处匹配时补充上下文或设置 replace_all=true。修改已有文件优先用本工具，避免整文件重写。",
+    "parameters": {"type": "object", "properties": {
+        "path": {"type": "string", "description": "相对于 workspace 的文件路径"},
+        "old_string": {"type": "string", "description": "要替换的原文，必须与文件内容完全一致；来自分页读取时不要带行号前缀"},
+        "new_string": {"type": "string", "description": "替换后的内容"},
+        "replace_all": {"type": "boolean", "description": "是否替换所有匹配，默认 false"},
+    }, "required": ["path", "old_string", "new_string"]},
 }}, {"type": "function", "function": {
     "name": "sftp_transfer",
     "description": "在本机 workspace 与当前 SSH 主机之间通过 SFTP 上传或下载单个文件，最大 512 MiB。",
@@ -382,9 +394,11 @@ TOOLS = [{"type": "function", "function": {
     }},
 }}, {"type": "function", "function": {
     "name": "workspace_root_read",
-    "description": "读取共享 workspace 根目录中不超过 256 KiB 的 UTF-8 文本文件。仅当用户在当前消息中明确要求使用共享根目录文件时调用；应用会请求用户批准本次任务的访问权限。",
+    "description": "读取共享 workspace 根目录中的 UTF-8 文本文件。不传 offset/limit 时返回不超过 256 KiB 的完整原文；传入后按行分页返回带“行号+Tab”前缀的内容，可读取大文件。行号前缀和截断标记不属于文件内容。仅当用户在当前消息中明确要求使用共享根目录文件时调用；应用会请求用户批准本次任务的访问权限。",
     "parameters": {"type": "object", "properties": {
         "path": {"type": "string", "description": "相对于共享 workspace 根目录的文件路径"},
+        "offset": {"type": "integer", "description": "起始行号，从 1 开始", "minimum": 1},
+        "limit": {"type": "integer", "description": "读取行数，默认 500，最大 2000", "minimum": 1, "maximum": 2000},
     }, "required": ["path"]},
 }}, {"type": "function", "function": {
     "name": "workspace_root_write",
@@ -394,6 +408,15 @@ TOOLS = [{"type": "function", "function": {
         "content": {"type": "string", "description": "完整文件内容"},
         "overwrite": {"type": "boolean", "description": "是否覆盖已有文件，默认 false"},
     }, "required": ["path", "content"]},
+}}, {"type": "function", "function": {
+    "name": "workspace_root_edit",
+    "description": "精确编辑共享 workspace 根目录中的 UTF-8 文本文件：用 new_string 替换与 old_string 完全一致的内容（含缩进与换行），不受 256 KiB 限制。old_string 默认必须唯一；多处匹配时补充上下文或设置 replace_all=true。仅当用户在当前消息中明确要求使用共享根目录文件时调用；应用会请求用户批准本次任务的访问权限。",
+    "parameters": {"type": "object", "properties": {
+        "path": {"type": "string", "description": "相对于共享 workspace 根目录的文件路径"},
+        "old_string": {"type": "string", "description": "要替换的原文，必须与文件内容完全一致；来自分页读取时不要带行号前缀"},
+        "new_string": {"type": "string", "description": "替换后的内容"},
+        "replace_all": {"type": "boolean", "description": "是否替换所有匹配，默认 false"},
+    }, "required": ["path", "old_string", "new_string"]},
 }}, {"type": "function", "function": {
     "name": "workspace_root_sftp_transfer",
     "description": "在共享 workspace 根目录与当前 SSH 主机之间通过 SFTP 上传或下载单个文件，最大 512 MiB。仅当用户在当前消息中明确要求使用共享根目录文件时调用；应用会请求用户批准本次任务的访问权限。",

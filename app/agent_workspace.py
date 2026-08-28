@@ -27,6 +27,9 @@ MAX_WORKSPACE_TEXT = 256 * 1024
 MAX_AGENT_INSTRUCTIONS = 64 * 1024
 MAX_SFTP_TRANSFER = 512 * 1024 * 1024
 MAX_LIST_ITEMS = 500
+MAX_READ_LINES = 2000
+DEFAULT_READ_LINES = 500
+MAX_READ_LINE_CHARS = 2000
 TRANSFER_CHUNK = 256 * 1024
 AGENT_INSTRUCTIONS_FILE = "AGENTS.md"
 MANAGED_START = "<!-- coshell:host-info:start -->"
@@ -293,13 +296,25 @@ class AgentWorkspace:
                 break
         return {"path": self._relative(directory, root), "entries": entries, "truncated": len(entries) >= MAX_LIST_ITEMS}
 
-    def read(self, path: Any, *, root: Path | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _line_number(value: Any, name: str) -> int:
+        try:
+            number = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} 必须是正整数") from exc
+        if number < 1:
+            raise ValueError(f"{name} 必须是不小于 1 的正整数")
+        return number
+
+    def read(
+        self, path: Any, *, offset: Any = None, limit: Any = None, root: Path | None = None
+    ) -> dict[str, Any]:
         target = self._path(path, root=root)
         if not target.is_file():
             raise FileNotFoundError(f"本地文件不存在：{self._relative(target, root)}")
         size = target.stat().st_size
-        if size > MAX_WORKSPACE_TEXT:
-            raise ValueError("workspace_read 仅支持不超过 256 KiB 的文本文件")
+        if offset is None and limit is None and size > MAX_WORKSPACE_TEXT:
+            raise ValueError("workspace_read 仅支持不超过 256 KiB 的文本文件；大文件请用 offset/limit 分页读取")
         raw = target.read_bytes()
         if b"\x00" in raw:
             raise ValueError("本地文件是二进制内容，请使用 sftp_transfer 传输")
@@ -307,19 +322,42 @@ class AgentWorkspace:
             content = raw.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise ValueError("本地文件不是 UTF-8 文本") from exc
-        return {"path": self._relative(target, root), "content": content, "size": size}
+        if offset is None and limit is None:
+            return {"path": self._relative(target, root), "content": content, "size": size}
+        start = self._line_number(offset, "offset") if offset is not None else 1
+        count = self._line_number(limit, "limit") if limit is not None else DEFAULT_READ_LINES
+        count = min(count, MAX_READ_LINES)
+        lines = content.split("\n") if content else []
+        if lines[-1] == "":
+            lines.pop()  # 结尾换行不占一行，行号与 cat -n 一致
+        total_lines = len(lines)
+        if start > total_lines:
+            raise ValueError(f"offset={start} 超出文件总行数 {total_lines}")
+        selected: list[str] = []
+        used = 0
+        for index in range(start - 1, min(start - 1 + count, total_lines)):
+            text = lines[index]
+            if len(text) > MAX_READ_LINE_CHARS:
+                text = text[:MAX_READ_LINE_CHARS] + "…（该行过长已截断）"
+            entry = f"{index + 1}\t{text}"
+            if selected and used + len(entry) > MAX_WORKSPACE_TEXT:
+                break
+            selected.append(entry)
+            used += len(entry) + 1
+        end_line = start - 1 + len(selected)
+        return {
+            "path": self._relative(target, root),
+            "content": "\n".join(selected),
+            "total_lines": total_lines,
+            "offset": start,
+            "limit": count,
+            "end_line": end_line,
+            "has_more": end_line < total_lines,
+            "size": size,
+        }
 
-    def write(self, path: Any, content: Any, overwrite: bool = False, *, root: Path | None = None) -> dict[str, Any]:
-        target = self._path(path, root=root)
-        text = str(content if content is not None else "")
-        raw = text.encode("utf-8")
-        if len(raw) > MAX_WORKSPACE_TEXT:
-            raise ValueError("workspace_write 单个文件不能超过 256 KiB")
-        if target.exists() and not overwrite:
-            raise FileExistsError("本地文件已存在；确认后可设置 overwrite=true")
-        if target.exists() and not target.is_file():
-            raise IsADirectoryError(f"目标不是文件：{self._relative(target, root)}")
-        target.parent.mkdir(parents=True, exist_ok=True)
+    @staticmethod
+    def _atomic_write(target: Path, raw: bytes, *, overwrite: bool) -> None:
         temporary = target.with_name(f".{target.name}.agent-{secrets.token_hex(6)}.tmp")
         try:
             temporary.write_bytes(raw)
@@ -333,7 +371,61 @@ class AgentWorkspace:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def write(self, path: Any, content: Any, overwrite: bool = False, *, root: Path | None = None) -> dict[str, Any]:
+        target = self._path(path, root=root)
+        text = str(content if content is not None else "")
+        raw = text.encode("utf-8")
+        if len(raw) > MAX_WORKSPACE_TEXT:
+            raise ValueError("workspace_write 单个文件不能超过 256 KiB")
+        if target.exists() and not overwrite:
+            raise FileExistsError("本地文件已存在；确认后可设置 overwrite=true")
+        if target.exists() and not target.is_file():
+            raise IsADirectoryError(f"目标不是文件：{self._relative(target, root)}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._atomic_write(target, raw, overwrite=overwrite)
         return {"path": self._relative(target, root), "size": len(raw), "overwritten": bool(overwrite)}
+
+    def edit(
+        self, path: Any, old_string: Any, new_string: Any, replace_all: bool = False, *, root: Path | None = None
+    ) -> dict[str, Any]:
+        target = self._path(path, root=root)
+        if not target.exists():
+            raise FileNotFoundError(f"本地文件不存在：{self._relative(target, root)}")
+        if not target.is_file():
+            raise IsADirectoryError(f"目标不是文件：{self._relative(target, root)}")
+        old = str(old_string if old_string is not None else "")
+        new = str(new_string if new_string is not None else "")
+        if not old:
+            raise ValueError("old_string 不能为空；创建新文件请使用 workspace_write")
+        if old == new:
+            raise ValueError("old_string 与 new_string 相同，无需编辑")
+        raw = target.read_bytes()
+        if b"\x00" in raw:
+            raise ValueError("本地文件是二进制内容，请使用 sftp_transfer 传输")
+        try:
+            content = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError("本地文件不是 UTF-8 文本") from exc
+        occurrences = content.count(old)
+        if occurrences == 0 and "\r\n" in content and "\n" in old and "\r" not in old and "\r" not in new:
+            # CRLF 文件中模型按 \n 给出的多行片段按 \r\n 匹配，避免局部替换失败。
+            crlf_old = old.replace("\n", "\r\n")
+            crlf_count = content.count(crlf_old)
+            if crlf_count:
+                old, new, occurrences = crlf_old, new.replace("\n", "\r\n"), crlf_count
+        if occurrences == 0:
+            raise ValueError("未在文件中找到 old_string；请先用 workspace_read 核对原文，注意行号前缀和截断标记不属于文件内容")
+        if occurrences > 1 and not replace_all:
+            raise ValueError(f"old_string 在文件中出现 {occurrences} 次；请补充更多上下文使其唯一，或设置 replace_all=true")
+        updated = content.replace(old, new) if replace_all else content.replace(old, new, 1)
+        payload = updated.encode("utf-8")
+        self._atomic_write(target, payload, overwrite=True)
+        return {
+            "path": self._relative(target, root),
+            "replacements": occurrences if replace_all else 1,
+            "size": len(payload),
+        }
 
     def sftp_transfer(
         self, session_id: str, direction: Any, local_path: Any, remote_path: Any, overwrite: bool = False
@@ -466,9 +558,19 @@ class AgentWorkspace:
         if tool_name == "workspace_list":
             return self.list(arguments.get("path", "."), root=root)
         if tool_name == "workspace_read":
-            return self.read(arguments.get("path"), root=root)
+            return self.read(
+                arguments.get("path"), offset=arguments.get("offset"), limit=arguments.get("limit"), root=root
+            )
         if tool_name == "workspace_write":
             return self.write(arguments.get("path"), arguments.get("content"), bool(arguments.get("overwrite", False)), root=root)
+        if tool_name == "workspace_edit":
+            return self.edit(
+                arguments.get("path"),
+                arguments.get("old_string"),
+                arguments.get("new_string"),
+                bool(arguments.get("replace_all", False)),
+                root=root,
+            )
         if tool_name == "sftp_transfer":
             return self.sftp_transfer(
                 session_id,
@@ -482,10 +584,20 @@ class AgentWorkspace:
         if tool_name == "workspace_root_list":
             return self.list(arguments.get("path", "."), root=self.root)
         if tool_name == "workspace_root_read":
-            return self.read(arguments.get("path"), root=self.root)
+            return self.read(
+                arguments.get("path"), offset=arguments.get("offset"), limit=arguments.get("limit"), root=self.root
+            )
         if tool_name == "workspace_root_write":
             return self.write(
                 arguments.get("path"), arguments.get("content"), bool(arguments.get("overwrite", False)), root=self.root
+            )
+        if tool_name == "workspace_root_edit":
+            return self.edit(
+                arguments.get("path"),
+                arguments.get("old_string"),
+                arguments.get("new_string"),
+                bool(arguments.get("replace_all", False)),
+                root=self.root,
             )
         if tool_name == "workspace_root_sftp_transfer":
             return self.workspace_root_sftp_transfer(

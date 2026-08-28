@@ -683,7 +683,8 @@ def agent_workspace_executor(
     """Build a task-scoped local tool executor with an explicit shared-root gate."""
     root_access_approved = False
     root_tools = {
-        "workspace_root_list", "workspace_root_read", "workspace_root_write", "workspace_root_sftp_transfer",
+        "workspace_root_list", "workspace_root_read", "workspace_root_write", "workspace_root_edit",
+        "workspace_root_sftp_transfer",
     }
 
     def execute(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:

@@ -21,7 +21,7 @@ from app.agent_permissions import AgentApprovalRegistry, classify_dangerous_comm
 from app.schemas import SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, AgentChatRestoreBody, AgentChatSaveBody, ServerBody, ShortcutBody
 from app import main as main_app
 from app.main import agent_message_with_terminal_context, agent_workspace_executor, agents, terminal_agents
-from app.agent_workspace import AgentWorkspace, MANAGED_END, MANAGED_START
+from app.agent_workspace import AgentWorkspace, MANAGED_END, MANAGED_START, MAX_WORKSPACE_TEXT
 from app.searxng_backend import _write_settings
 from app.mcp import normalize_mcp_url, search_tools
 from app.device_secrets import protect as protect_device_secret, unprotect as unprotect_device_secret
@@ -602,6 +602,122 @@ def test_agent_workspace_root_tools_share_and_persist_files_across_servers(tmp_p
         workspace.execute("two", "workspace_root_read", {"path": "../outside.txt"})
 
 
+def test_agent_workspace_read_supports_line_ranges(tmp_path):
+    session = SimpleNamespace(sftp=MemorySftp(), server_id=7, host="example.test", port=22, username="root", sftp_lock=threading.RLock())
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _session_id: session)
+    workspace.write("notes/config.txt", "alpha\nbeta\ngamma\ndelta\n", True)
+
+    legacy = workspace.read("notes/config.txt")
+    assert legacy == {"path": "notes/config.txt", "content": "alpha\nbeta\ngamma\ndelta\n", "size": 23}
+
+    paged = workspace.read("notes/config.txt", offset=2, limit=2)
+    assert paged["content"] == "2\tbeta\n3\tgamma"
+    assert paged["total_lines"] == 4
+    assert (paged["offset"], paged["limit"], paged["end_line"]) == (2, 2, 3)
+    assert paged["has_more"] is True
+
+    tail = workspace.read("notes/config.txt", offset=4)
+    assert tail["content"] == "4\tdelta"
+    assert tail["has_more"] is False
+
+    with pytest.raises(ValueError, match="总行数"):
+        workspace.read("notes/config.txt", offset=5)
+    with pytest.raises(ValueError, match="offset 必须是正整数"):
+        workspace.read("notes/config.txt", offset="abc")
+
+    workspace.execute("ssh-1", "workspace_write", {"path": "cfg.txt", "content": "alpha\nbeta\ngamma\ndelta\n"})
+    scoped = workspace.execute("ssh-1", "workspace_read", {"path": "cfg.txt", "offset": "3", "limit": "1"})
+    assert scoped["content"] == "3\tgamma"
+
+
+def test_agent_workspace_read_pages_large_files(tmp_path):
+    session = SimpleNamespace(sftp=MemorySftp(), server_id=7, host="example.test", port=22, username="root", sftp_lock=threading.RLock())
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _session_id: session)
+    big = tmp_path / "workspace" / "big.log"
+    big.write_text("".join(f"line-{i:05d}-{'x' * 56}\n" for i in range(1, 6001)), encoding="utf-8", newline="")
+    assert big.stat().st_size > MAX_WORKSPACE_TEXT
+
+    with pytest.raises(ValueError, match="256 KiB"):
+        workspace.read("big.log")
+    paged = workspace.read("big.log", offset=5998, limit=10)
+    assert paged["total_lines"] == 6000
+    assert paged["content"] == "\n".join(f"{n}\tline-{n:05d}-" + "x" * 56 for n in (5998, 5999, 6000))
+    assert paged["has_more"] is False
+
+
+def test_agent_workspace_edit_replaces_text_precisely(tmp_path):
+    session = SimpleNamespace(sftp=MemorySftp(), server_id=7, host="example.test", port=22, username="root", sftp_lock=threading.RLock())
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _session_id: session)
+    workspace.write("app.conf", "host = 127.0.0.1\nport = 22\nname = demo\n", True)
+
+    edited = workspace.edit("app.conf", "port = 22", "port = 2222")
+    assert edited == {
+        "path": "app.conf",
+        "replacements": 1,
+        "size": len("host = 127.0.0.1\nport = 2222\nname = demo\n".encode()),
+    }
+    assert workspace.read("app.conf")["content"] == "host = 127.0.0.1\nport = 2222\nname = demo\n"
+
+    workspace.execute("ssh-1", "workspace_write", {"path": "app.conf", "content": "host = 127.0.0.1\nport = 22\nname = demo\n"})
+    scoped = workspace.execute("ssh-1", "workspace_edit", {
+        "path": "app.conf", "old_string": "name = demo", "new_string": "name = prod",
+    })
+    assert scoped["path"] == "app.conf" and scoped["replacements"] == 1
+    assert workspace.execute("ssh-1", "workspace_read", {"path": "app.conf"})["content"] == "host = 127.0.0.1\nport = 22\nname = prod\n"
+
+
+def test_agent_workspace_edit_requires_unique_match_or_replace_all(tmp_path):
+    session = SimpleNamespace(sftp=MemorySftp(), server_id=7, host="example.test", port=22, username="root", sftp_lock=threading.RLock())
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _session_id: session)
+    workspace.write("dup.txt", "aa\nxx\naa\n", True)
+
+    with pytest.raises(ValueError, match="2 次"):
+        workspace.edit("dup.txt", "aa", "bb")
+    replaced = workspace.edit("dup.txt", "aa", "bb", True)
+    assert replaced["replacements"] == 2
+    assert workspace.read("dup.txt")["content"] == "bb\nxx\nbb\n"
+
+
+def test_agent_workspace_edit_error_paths_and_crlf_fallback(tmp_path):
+    session = SimpleNamespace(sftp=MemorySftp(), server_id=7, host="example.test", port=22, username="root", sftp_lock=threading.RLock())
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _session_id: session)
+    workspace.write("data.txt", "one\ntwo\n", True)
+
+    with pytest.raises(FileNotFoundError):
+        workspace.edit("missing.txt", "one", "1")
+    with pytest.raises(ValueError, match="不能为空"):
+        workspace.edit("data.txt", "", "1")
+    with pytest.raises(ValueError, match="相同"):
+        workspace.edit("data.txt", "one", "one")
+    with pytest.raises(ValueError, match="未在文件中找到"):
+        workspace.edit("data.txt", "three", "3")
+
+    target = tmp_path / "workspace" / "win.conf"
+    target.write_bytes(b"first\r\nsecond\r\n")
+    workspace.edit("win.conf", "first\nsecond", "1st\n2nd")
+    assert target.read_bytes() == b"1st\r\n2nd\r\n"
+
+
+def test_agent_workspace_root_edit_targets_shared_root(tmp_path):
+    sessions = {
+        "one": SimpleNamespace(sftp=MemorySftp(), server_id=1, host="one.test", port=22, username="root", sftp_lock=threading.RLock()),
+        "two": SimpleNamespace(sftp=MemorySftp(), server_id=2, host="two.test", port=22, username="root", sftp_lock=threading.RLock()),
+    }
+    workspace = AgentWorkspace(tmp_path / "workspace", sessions.__getitem__)
+
+    workspace.execute("one", "workspace_root_write", {"path": "shared/deploy.sh", "content": "echo v1\n"})
+    edited = workspace.execute("two", "workspace_root_edit", {
+        "path": "shared/deploy.sh", "old_string": "echo v1", "new_string": "echo v2",
+    })
+    assert edited["path"] == "shared/deploy.sh" and edited["replacements"] == 1
+    assert (tmp_path / "workspace" / "shared" / "deploy.sh").read_text(encoding="utf-8") == "echo v2\n"
+
+    with pytest.raises(FileNotFoundError):
+        workspace.execute("two", "workspace_edit", {
+            "path": "shared/deploy.sh", "old_string": "echo v2", "new_string": "echo v3",
+        })
+
+
 def test_workspace_root_access_approval_is_scoped_to_one_agent_task(monkeypatch):
     class FakeApprovals:
         def __init__(self):
@@ -919,6 +1035,28 @@ def test_agent_reports_file_edit_while_streaming_workspace_write_arguments(monke
     }
 
 
+def test_agent_reports_file_edit_while_streaming_workspace_edit_arguments(monkeypatch):
+    chunks = [
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "edit-1", "type": "function",
+            "function": {"name": "workspace_e", "arguments": ""},
+        }]}}]},
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "function": {"name": "dit", "arguments": '{"path":"app.conf","old_string":"a","new_string":"b"}'},
+        }]}}]},
+    ]
+    monkeypatch.setattr("app.agent.openai_stream_request", lambda *_args, **_kwargs: iter(chunks))
+    events = []
+
+    message = stream_chat_message("https://example.test/v1", "key", {"model": "model"}, events.append)
+
+    assert events == [{"type": "local_tool_prepare", "id": "edit-1", "tool": "workspace_edit"}]
+    assert message["tool_calls"][0]["function"] == {
+        "name": "workspace_edit",
+        "arguments": '{"path":"app.conf","old_string":"a","new_string":"b"}',
+    }
+
+
 def test_glm_and_deepseek_thinking_is_hidden_but_preserved(monkeypatch):
     chunks = [
         {"choices": [{"delta": {"reasoning_content": "private reasoning"}}]},
@@ -1075,13 +1213,18 @@ def test_agent_prompt_includes_local_date_and_workspace_tools(monkeypatch):
     )
     names = {tool["function"]["name"] for tool in payloads[0]["tools"]}
     assert names >= {
-        "workspace_list", "workspace_read", "workspace_write", "sftp_transfer",
+        "workspace_list", "workspace_read", "workspace_write", "workspace_edit", "sftp_transfer",
         "initialize_host_workspace",
-        "workspace_root_list", "workspace_root_read", "workspace_root_write", "workspace_root_sftp_transfer",
+        "workspace_root_list", "workspace_root_read", "workspace_root_write", "workspace_root_edit",
+        "workspace_root_sftp_transfer",
     }
     assert "只有当用户在当前消息中明确要求访问共享 workspace 根目录" in payloads[0]["messages"][0]["content"]
     assert "本机用于生产 API，禁止重启数据库。" in payloads[0]["messages"][0]["content"]
     assert datetime.now().astimezone().date().isoformat() in payloads[0]["messages"][0]["content"]
+    prompt = payloads[0]["messages"][0]["content"]
+    assert "sftp_transfer 把文件下载到 workspace" in prompt
+    assert "workspace_read 分页查看、workspace_edit 精确修改" in prompt
+    assert "overwrite=true 上传覆盖远端原文件" in prompt
     assert local_calls == [("workspace_list", {"path": "."})]
     assert result["steps"] == [{"tool": "workspace_list", "path": "."}]
     assert events == [
