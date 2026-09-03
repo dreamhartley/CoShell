@@ -83,6 +83,7 @@ class AgentSettingsBody(BaseModel):
     api_key: str | None = Field(default=None, max_length=4000)
     model: str = Field(default="", max_length=500)
     builtin_web_search: bool = True
+    context_1m: bool = False
 
 
 class SSHKeyBody(BaseModel):

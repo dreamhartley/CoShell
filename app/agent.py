@@ -322,6 +322,22 @@ MAX_FETCH_BYTES = 2 * 1024 * 1024
 MAX_FETCH_TEXT = 20_000
 MAX_FETCH_LINKS = 50
 
+# 上下文管理：模型窗口自动探测，历史按 token 预算裁剪。
+# 探测优先级：设置中"强制 1M 上下文"勾选 > /models 返回的长度字段
+# > 模型名内嵌长度后缀 > 已知模型家族表 > DEFAULT_CONTEXT_WINDOW 兜底。
+DEFAULT_CONTEXT_WINDOW = 262_144
+# 设置勾选"强制 1M 上下文"时使用的窗口大小，最高优先级，直接短路其余探测。
+FORCED_CONTEXT_WINDOW = 1_000_000
+# 历史预算占窗口的比例：其余部分留给系统提示、工具定义、用户消息和模型输出。
+CONTEXT_TOKEN_FRACTION = 0.6
+MIN_HISTORY_TOKEN_BUDGET = 4_000
+DEFAULT_HISTORY_TOKEN_BUDGET = 100_000
+# 批量裁剪的保留比例：超预算时只裁到预算的 3/4 而非贴边上限，此后多轮请求
+# 的前缀保持不变，服务商的前缀缓存可以持续命中，而不是每轮滑动失效一次。
+TRIM_KEEP_FRACTION = 0.75
+# 单条工具结果存入历史的字符上限：超长字段截断中段，避免单条结果挤占整个预算。
+TOOL_RESULT_MAX_CHARS = 24_000
+
 TOOLS = [{"type": "function", "function": {
     "name": "execute_command",
     "description": "在当前 SSH 远程主机上执行 shell 命令并返回退出码、标准输出和标准错误。",
@@ -652,21 +668,152 @@ def web_fetch(url: str) -> dict[str, Any]:
     return {"url": final_url, "title": title, "content_type": content_type, "text": text, "links": links, "truncated": len(text) >= MAX_FETCH_TEXT}
 
 
-def trim_conversation_history(messages: list[dict[str, Any]], max_messages: int = 40) -> list[dict[str, Any]]:
-    """Keep the trailing part of a conversation (excluding the leading system message).
+def estimate_tokens(text: str) -> int:
+    """粗略估算文本 token 数：CJK 字符按 1 token，其余按 4 字符 1 token。"""
+    if not text:
+        return 0
+    wide = sum(1 for char in text if ord(char) > 0x2E7F)
+    return wide + (len(text) - wide) // 4 + 1
 
-    The slice boundary must never land on a tool result: its owning
-    assistant(tool_calls) message would be dropped, and upstream providers
-    reject an orphaned tool message with HTTP 400
-    ("Messages with role 'tool' must be a response to a preceding message
-    with 'tool_calls'").
+
+def _message_tokens(message: dict[str, Any]) -> int:
+    return estimate_tokens(json.dumps(message, ensure_ascii=False)) + 8
+
+
+def trim_conversation_history(messages: list[dict[str, Any]], max_tokens: int = DEFAULT_HISTORY_TOKEN_BUDGET) -> list[dict[str, Any]]:
+    """按 token 预算保留历史尾部（含首条 system 消息），超预算时批量裁剪。
+
+    裁剪边界不会落在 tool 结果上：否则其所属的 assistant(tool_calls) 消息会
+    被丢弃，上游以 HTTP 400 拒绝孤立的 tool 消息。超预算时只保留预算的
+    TRIM_KEEP_FRACTION，避免每轮贴边裁掉一条导致请求前缀持续移动、服务商的
+    前缀缓存反复失效。
     """
+    head = messages[:1]
     history = messages[1:]
-    if len(history) > max_messages:
-        history = history[-max_messages:]
-        while history and history[0].get("role") == "tool":
-            history.pop(0)
-    return history
+    total = sum(_message_tokens(item) for item in history)
+    if total <= max_tokens:
+        return messages
+    limit = max(1, int(max_tokens * TRIM_KEEP_FRACTION))
+    kept: list[dict[str, Any]] = []
+    used = 0
+    for item in reversed(history):
+        cost = _message_tokens(item)
+        if kept and used + cost > limit:
+            break
+        kept.append(item)
+        used += cost
+    kept.reverse()
+    while kept and kept[0].get("role") == "tool":
+        kept.pop(0)
+    return head + kept
+
+
+def _tool_result_content(result: dict[str, Any]) -> str:
+    """序列化工具结果；超长字符串字段截断中段，保证历史里单条结果不挤占预算。"""
+    text = json.dumps(result, ensure_ascii=False)
+    if len(text) <= TOOL_RESULT_MAX_CHARS:
+        return text
+    slimmed: dict[str, Any] = {}
+    for key, value in result.items():
+        if isinstance(value, str) and len(value) > TOOL_RESULT_MAX_CHARS:
+            head_size = TOOL_RESULT_MAX_CHARS * 2 // 3
+            tail_size = TOOL_RESULT_MAX_CHARS // 3
+            omitted = len(value) - head_size - tail_size
+            slimmed[key] = (
+                f"{value[:head_size]}\n…[中间已省略约 {omitted} 字符以控制上下文长度；"
+                f"如需完整信息请缩小查询范围重新获取，或用 workspace_read 的 offset/limit 分页读取]…\n{value[-tail_size:]}"
+            )
+        else:
+            slimmed[key] = value
+    return json.dumps(slimmed, ensure_ascii=False)
+
+
+# /models 返回中常见的上下文长度字段名，取值时全部尝试并取最小值（最保守）。
+_CONTEXT_FIELD_NAMES = ("context_length", "context_window", "max_model_len", "max_context_length", "max_input_tokens")
+# 常见模型家族的窗口大小：仅当 /models 未返回长度字段时兜底。
+_MODEL_CONTEXT_TABLE: tuple[tuple[str, int], ...] = (
+    (r"glm-4\.6", 200_000),
+    (r"glm-4\.?5", 128_000),
+    (r"glm-4", 128_000),
+    (r"deepseek", 128_000),
+    (r"claude", 200_000),
+    (r"gpt-5", 400_000),
+    (r"gpt-4\.1", 1_000_000),
+    (r"gpt-4o|gpt-4-turbo|gpt-4\.[56]", 128_000),
+    (r"gemini-2\.5|gemini-3", 1_000_000),
+    (r"gemini-1\.5-pro", 2_000_000),
+)
+_context_window_cache: dict[tuple[str, str], int] = {}
+_context_window_lock = threading.Lock()
+
+
+def _context_from_model_name(model: str) -> int | None:
+    low = model.strip().lower()
+    for pattern, window in _MODEL_CONTEXT_TABLE:
+        if re.search(pattern, low):
+            return window
+    for pattern, unit in ((r"[-_](\d{1,4})k(?:[-_.]|$)", 1024), (r"[-_](\d+)m(?:[-_.]|$)", 1024 * 1024)):
+        match = re.search(pattern, low)
+        if match:
+            value = int(match.group(1)) * unit
+            if 4096 <= value <= 10_000_000:
+                return value
+    return None
+
+
+def _context_from_models_payload(payload: dict[str, Any], model: str) -> int | None:
+    items = payload.get("data") or payload.get("models") or []
+    target = model.strip().lower()
+    target_tail = target.rsplit("/", 1)[-1]
+    best: int | None = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or item.get("name") or item.get("model") or "").strip().lower()
+        if not item_id or (item_id != target and item_id.rsplit("/", 1)[-1] != target_tail):
+            continue
+        for field in _CONTEXT_FIELD_NAMES:
+            value = item.get(field)
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value.strip())
+            if isinstance(value, int) and not isinstance(value, bool) and 4096 <= value <= 10_000_000:
+                best = value if best is None else min(best, value)
+                break
+    return best
+
+
+def detect_context_window(base_url: str, api_key: str, model: str, *, forced: bool = False) -> int:
+    """探测模型上下文窗口（token）：强制 1M 勾选最高，其后 /models 字段优先，模型名推断兜底。
+
+    探测属于尽力而为：网络失败、接口不支持或字段缺失都静默回退，不影响
+    聊天本身。结果按 (地址, 模型) 缓存，避免每次任务都多一次 /models 请求。
+    """
+    if forced:
+        return FORCED_CONTEXT_WINDOW
+    key = (normalize_api_base(base_url), model.strip().lower())
+    with _context_window_lock:
+        cached = _context_window_cache.get(key)
+    if cached:
+        return cached
+    window = _context_from_model_name(model)
+    base = normalize_api_base(base_url)
+    candidates = [base]
+    if not base.lower().endswith("/v1"):
+        candidates.append(base + "/v1")
+    for candidate in candidates:
+        try:
+            payload = openai_request(candidate, api_key, "models", timeout=8)
+        except Exception:  # 探测失败不阻断聊天
+            continue
+        probed = _context_from_models_payload(payload, model)
+        if probed:
+            window = probed
+            break
+    if window is None:
+        window = DEFAULT_CONTEXT_WINDOW
+    with _context_window_lock:
+        _context_window_cache[key] = window
+    return window
 
 
 @dataclass
@@ -715,6 +862,7 @@ class AgentRegistry:
         workspace_instructions: str | None = None,
         max_rounds: int = MAX_AGENT_ROUNDS,
         cancel_event: threading.Event | None = None,
+        context_window: int | None = None,
     ) -> dict[str, Any]:
         if not text.strip():
             raise AgentError("请输入 Agent 指令")
@@ -771,10 +919,20 @@ class AgentRegistry:
                 history = history[1:]
             messages = [{"role": "system", "content": system_prompt + "\n" + runtime_note + "\n" + search_note + instructions_note}, *history, {"role": "user", "content": text.strip()}]
             steps: list[dict[str, Any]] = []
+            # 历史预算 = 上下文窗口的 60%，减去系统提示与工具定义；其余留给
+            # 用户消息和模型输出（含思考内容）。窗口由调用方探测传入，未传时
+            # 按模型名推断，最后退回保守默认值，保证不额外发起网络请求。
+            window = context_window if isinstance(context_window, int) and context_window >= 4096 else None
+            if window is None:
+                window = _context_from_model_name(model) or DEFAULT_CONTEXT_WINDOW
+            overhead_tokens = _message_tokens(messages[0]) + estimate_tokens(json.dumps(available_tools, ensure_ascii=False))
+            history_budget = max(MIN_HISTORY_TOKEN_BUDGET, int(window * CONTEXT_TOKEN_FRACTION) - overhead_tokens)
             max_rounds = max(1, min(MAX_AGENT_ROUNDS, max_rounds))
             for _ in range(max_rounds):
                 if cancel_event and cancel_event.is_set():
                     raise AgentCancelled("Agent 任务已停止")
+                # 请求前裁剪超预算历史；批量保留让前缀在多轮之间保持稳定。
+                messages = trim_conversation_history(messages, history_budget)
                 request_payload = {
                     "model": model, "messages": messages, "tools": available_tools, "tool_choice": "auto", "temperature": 0.2,
                 }
@@ -808,7 +966,7 @@ class AgentRegistry:
                 messages.append(assistant_message)
                 if not tool_calls:
                     answer = assistant_message["content"] or "任务已结束。"
-                    conversation.messages = trim_conversation_history(messages)
+                    conversation.messages = trim_conversation_history(messages, history_budget)
                     return {"message": answer, "steps": steps}
                 for call in tool_calls:
                     if cancel_event and cancel_event.is_set():
@@ -843,7 +1001,7 @@ class AgentRegistry:
                     elif tool_name == "web_search":
                         if not builtin_web_search:
                             result = {"error": "内置联网搜索已关闭"}
-                            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result, ensure_ascii=False)})
+                            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": _tool_result_content(result)})
                             continue
                         try:
                             arguments = json.loads(function.get("arguments") or "{}")
@@ -858,7 +1016,7 @@ class AgentRegistry:
                     elif tool_name == "web_fetch":
                         if not builtin_web_search:
                             result = {"error": "内置网页读取已关闭"}
-                            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result, ensure_ascii=False)})
+                            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": _tool_result_content(result)})
                             continue
                         try:
                             arguments = json.loads(function.get("arguments") or "{}")
@@ -916,7 +1074,7 @@ class AgentRegistry:
                             result = {"error": str(exc)}
                     else:
                         result = {"error": "不支持的工具"}
-                    messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": json.dumps(result, ensure_ascii=False)})
+                    messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": _tool_result_content(result)})
         # 达到自动执行轮数上限：让模型基于已有结果做一次总结，而不是直接中断任务。
         messages.append({"role": "system", "content": "工具执行轮次已达到本次任务上限。不要再调用工具；请根据已有执行结果总结当前完成情况、明确尚未完成的步骤，并告诉用户可以在当前入口发送“继续”接着处理。"})
         try:
@@ -929,5 +1087,5 @@ class AgentRegistry:
         except AgentError:
             answer = f"本次任务已达到 {max_rounds} 轮执行上限。已执行的命令和结果显示在上方，请在当前入口发送“继续”接着处理。"
         messages.append({"role": "assistant", "content": answer})
-        conversation.messages = trim_conversation_history(messages)
+        conversation.messages = trim_conversation_history(messages, history_budget)
         return {"message": answer, "steps": steps, "limit_reached": True}

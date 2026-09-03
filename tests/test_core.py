@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from app.database import Database
 from app.ssh import TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, VerifiedHostKeyPolicy, clean_remote_path, create_ssh_key_pair, normalize_remote_os, parse_private_key, save_ssh_key_pair
 from app.vault import Vault, VaultError
-from app.agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, _WebPageParser, _validate_public_url, list_models, model_request_options, normalize_api_base, openai_stream_request, openai_url, stream_chat_message, trim_conversation_history, web_search
+from app.agent import DEFAULT_CONTEXT_WINDOW, FORCED_CONTEXT_WINDOW, AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, _WebPageParser, _context_from_model_name, _context_window_cache, _tool_result_content, _validate_public_url, detect_context_window, estimate_tokens, list_models, model_request_options, normalize_api_base, openai_stream_request, openai_url, stream_chat_message, trim_conversation_history, web_search
 from app.agent_permissions import AgentApprovalRegistry, classify_dangerous_command
 from app.schemas import SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, AgentChatRestoreBody, AgentChatSaveBody, ServerBody, ShortcutBody
 from app import main as main_app
@@ -1405,27 +1405,91 @@ def _assert_tool_messages_follow_their_owner(messages):
 def test_trim_conversation_history_never_starts_with_orphan_tool():
     system = [{"role": "system", "content": "s"}]
     tool_result = {"role": "tool", "tool_call_id": "call-x", "content": "{}"}
-    # 44 条历史:边界 [-40:] 恰好落在第 1 轮的工具结果上,必须把开头的 tool 全部丢弃。
     messages = [*system, {"role": "user", "content": "u"}]
     for round_index in range(2):
         messages.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"a{round_index}", "type": "function", "function": {"name": "f", "arguments": "{}"}}]})
         for _ in range(20):
             messages.append(tool_result)
     messages.append({"role": "assistant", "content": "完成"})
-    trimmed = trim_conversation_history(messages)
-    assert trimmed[0]["role"] != "tool"
-    _assert_tool_messages_follow_their_owner(trimmed)
-    # 边界落在 assistant(tool_calls) 上时保留它,不额外截断。
-    alternate = [*system, {"role": "user", "content": "u"}]
-    for _ in range(20):
-        alternate.append({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]})
-        alternate.append(tool_result)
-    alternate.append({"role": "assistant", "content": "完成"})
-    trimmed = trim_conversation_history(alternate)
-    assert trimmed[0]["role"] == "assistant" and trimmed[0].get("tool_calls")
-    # 不足上限时原样保留(仅去掉 system)。
+    # 各种预算下都不产生孤立 tool 结果；小预算必须真实裁剪。
+    for budget in (120, 300, 1000, 100_000):
+        trimmed = trim_conversation_history(messages, max_tokens=budget)
+        assert trimmed[0]["role"] == "system"
+        assert trimmed[1]["role"] != "tool"
+        _assert_tool_messages_follow_their_owner(trimmed[1:])
+    assert len(trim_conversation_history(messages, max_tokens=120)) < len(messages)
+    # 不足预算时原样保留（含 system）。
     short = [*system, {"role": "user", "content": "u"}, {"role": "assistant", "content": "ok"}]
-    assert trim_conversation_history(short) == short[1:]
+    assert trim_conversation_history(short, max_tokens=100_000) == short
+
+
+def test_trim_conversation_history_token_budget_batch():
+    system = {"role": "system", "content": "s"}
+    history = [system, {"role": "user", "content": "u0"}]
+    history += [{"role": "assistant", "content": "a" * 400} for _ in range(30)]  # 每条约 100 token
+    trimmed = trim_conversation_history(history, max_tokens=1000)
+    assert trimmed[0] is system
+    assert len(trimmed) < len(history)
+    tokens = sum(estimate_tokens(json.dumps(item, ensure_ascii=False)) + 8 for item in trimmed[1:])
+    assert tokens <= 1000
+    # 批量裁剪留有余量：在余量内追加新消息不会再次触发裁剪，前缀保持稳定。
+    grown = trimmed + [{"role": "assistant", "content": "n" * 100} for _ in range(5)]
+    assert trim_conversation_history(grown, max_tokens=1000) == grown
+
+
+def test_trim_conversation_history_keeps_newest_when_over_budget():
+    system = {"role": "system", "content": "s"}
+    huge = {"role": "user", "content": "a" * 8000}
+    assert trim_conversation_history([system, huge], max_tokens=100) == [system, huge]
+
+
+def test_estimate_tokens_mixed_scripts():
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("abcdefgh") == 3  # 8//4+1
+    assert estimate_tokens("你好世界再见") == 7  # 6 个 CJK + 1
+
+
+def test_detect_context_window_prefers_models_payload(monkeypatch):
+    monkeypatch.setattr("app.agent.openai_request", lambda *args, **kwargs: {"data": [{"id": "test-model", "context_length": 65536}]})
+    _context_window_cache.clear()
+    assert detect_context_window("https://example.test/v1", "key", "test-model") == 65536
+
+
+def test_detect_context_window_fallback_chain(monkeypatch):
+    assert _context_from_model_name("GLM-4.6") == 200_000
+    assert _context_from_model_name("moonshot-v1-128k") == 131_072
+    assert _context_from_model_name("totally-unknown") is None
+
+    def fail(*args, **kwargs):
+        raise AgentError("不支持", 404)
+
+    monkeypatch.setattr("app.agent.openai_request", fail)
+    _context_window_cache.clear()
+    assert detect_context_window("https://example.test/v1", "key", "totally-unknown") == DEFAULT_CONTEXT_WINDOW
+    # 名称推断兜底（家族表）优于默认值
+    assert detect_context_window("https://example.test/v1", "key", "deepseek-chat") == 128_000
+
+
+def test_detect_context_window_forced_1m_beats_everything(monkeypatch):
+    assert DEFAULT_CONTEXT_WINDOW == 262_144
+
+    def fail(*args, **kwargs):
+        raise AssertionError("强制 1M 时不应再发起探测请求")
+
+    monkeypatch.setattr("app.agent.openai_request", fail)
+    _context_window_cache.clear()
+    assert detect_context_window("https://example.test/v1", "key", "unknown-model", forced=True) == FORCED_CONTEXT_WINDOW == 1_000_000
+
+
+def test_tool_result_content_caps_oversized_fields():
+    short = _tool_result_content({"exit_code": 0, "stdout": "ok"})
+    assert json.loads(short)["stdout"] == "ok"
+    content = _tool_result_content({"exit_code": 0, "stdout": "x" * 60_000, "stderr": ""})
+    payload = json.loads(content)  # 截断后必须仍是合法 JSON
+    assert len(content) < 60_000
+    assert "已省略" in payload["stdout"]
+    assert payload["stdout"].startswith("x") and payload["stdout"].endswith("x")
+    assert payload["exit_code"] == 0
 
 
 def test_long_tool_loop_then_followup_request_has_valid_tool_pairing(monkeypatch):
@@ -1495,7 +1559,26 @@ def test_database_additive_columns_exist(tmp_path):
     assert "ssh_key_id" in server_columns
     assert "os_type" in server_columns
     assert "builtin_web_search" in agent_columns
+    assert "context_1m" in agent_columns
     db.close()
+
+
+def test_backup_accepts_legacy_agent_settings_without_context_1m(tmp_path):
+    source = Database(tmp_path / "source.db")
+    source.execute("INSERT INTO agent_settings(id,api_url,model,builtin_web_search) VALUES(1,'https://api.test/v1','m',1)")
+    content = create_backup(source)
+
+    legacy = json.loads(content)
+    legacy["tables"]["agent_settings"][0].pop("context_1m")
+    legacy_bytes = json.dumps(legacy).encode()
+    parsed = parse_backup(legacy_bytes)
+    assert parsed["agent_settings"][0]["context_1m"] == 0
+
+    target = Database(tmp_path / "target.db")
+    assert restore_backup(target, legacy_bytes)["agent_settings"] == 1
+    assert target.fetchone("SELECT api_url,model,context_1m FROM agent_settings") == {"api_url": "https://api.test/v1", "model": "m", "context_1m": 0}
+    source.close()
+    target.close()
 
 
 @pytest.mark.parametrize(("release", "expected"), [

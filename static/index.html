@@ -172,6 +172,7 @@
         <label>API 地址<input name="api_url" type="url" required placeholder="https://api.openai.com/v1"></label>
         <label>API 密钥<input name="api_key" type="password" autocomplete="new-password" placeholder="留空则继续使用已保存的密钥"><small id="agent-key-status">无鉴权的兼容接口可以留空。</small></label>
         <label>模型<div class="model-row"><select name="model" required><option value="">请先获取模型列表</option></select><button id="agent-models-refresh" type="button">获取模型</button></div><input name="model_custom" class="hidden" placeholder="输入模型 ID，例如 gpt-4.1"><small id="agent-models-status">支持基础地址，也支持粘贴完整的 /chat/completions 地址。</small></label>
+        <label class="check"><input name="context_1m" type="checkbox"> 启用 1M 上下文窗口</label>
         <label class="check"><input name="builtin_web_search" type="checkbox" checked> 启用内置联网工具（搜索和网页读取）</label>
         <small>关闭后 Agent 不会使用内置搜索；仍可使用下方已启用的 MCP 搜索服务。</small>
         <div class="settings-section-title"><strong>MCP 搜索服务</strong><button id="mcp-install-toggle" type="button">安装 MCP</button></div>

@@ -22,7 +22,7 @@ TABLES: dict[str, tuple[str, ...]] = {
     "host_keys": ("host", "port", "algorithm", "fingerprint", "key_base64", "trusted_at"),
     "terminal_tabs": ("id", "title", "server_id", "position", "last_path"),
     "settings": ("key", "value"),
-    "agent_settings": ("id", "api_url", "api_key_enc", "model", "updated_at", "builtin_web_search"),
+    "agent_settings": ("id", "api_url", "api_key_enc", "model", "updated_at", "builtin_web_search", "context_1m"),
     "mcp_servers": ("id", "name", "url", "auth_token_enc", "enabled", "tools_json", "created_at", "updated_at"),
     "agent_chats": ("id", "server_id", "title", "model", "display", "context", "created_at", "updated_at"),
 }
@@ -89,6 +89,9 @@ def parse_backup(content: bytes) -> dict[str, list[dict[str, Any]]]:
             # Backups made before host OS icons existed have no os_type field.
             if table == "servers" and isinstance(row, dict) and set(row) == set(columns) - {"os_type"}:
                 row = {**row, "os_type": "default"}
+            # Backups made before the 1M-context toggle existed have no context_1m field.
+            if table == "agent_settings" and isinstance(row, dict) and set(row) == set(columns) - {"context_1m"}:
+                row = {**row, "context_1m": 0}
             if not isinstance(row, dict) or set(row) != set(columns):
                 raise BackupError(f"备份文件中的 {table} 字段不匹配")
             decoded.append({column: _decode(row[column]) for column in columns})

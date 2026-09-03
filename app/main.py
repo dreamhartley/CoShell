@@ -23,7 +23,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, Web
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, list_models, openai_request
+from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request
 from .agent_permissions import AgentApprovalRegistry, classify_dangerous_command
 from .agent_workspace import AgentWorkspace
 from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, restore_backup
@@ -479,6 +479,7 @@ def get_agent_settings():
         "model": row["model"] if row else "",
         "api_key_configured": bool(row and row.get("api_key_enc")),
         "builtin_web_search": bool(row.get("builtin_web_search", 1)) if row else True,
+        "context_1m": bool(row.get("context_1m", 0)) if row else False,
     }
 
 
@@ -490,9 +491,9 @@ def save_agent_settings(body: AgentSettingsBody):
     except VaultError as exc:
         raise HTTPException(423, "请先在密码库设置中解锁保险库，再保存 API 密钥") from exc
     db.execute(
-        "INSERT INTO agent_settings(id,api_url,api_key_enc,model,builtin_web_search) VALUES(1,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET api_url=excluded.api_url,api_key_enc=excluded.api_key_enc,model=excluded.model,builtin_web_search=excluded.builtin_web_search,updated_at=CURRENT_TIMESTAMP",
-        (body.api_url.strip().rstrip("/"), key_enc, body.model.strip(), int(body.builtin_web_search)),
+        "INSERT INTO agent_settings(id,api_url,api_key_enc,model,builtin_web_search,context_1m) VALUES(1,?,?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET api_url=excluded.api_url,api_key_enc=excluded.api_key_enc,model=excluded.model,builtin_web_search=excluded.builtin_web_search,context_1m=excluded.context_1m,updated_at=CURRENT_TIMESTAMP",
+        (body.api_url.strip().rstrip("/"), key_enc, body.model.strip(), int(body.builtin_web_search), int(body.context_1m)),
     )
     return {"ok": True, "api_key_configured": bool(key_enc)}
 
@@ -734,17 +735,23 @@ async def agent_chat(body: AgentChatBody):
             raise AgentError("请先在设置中配置 Agent")
         key = agent_api_key()
         terminal_agents.clear(body.session_id)
-        return await asyncio.to_thread(
-            terminal_agents.chat, body.session_id, agent_message_with_terminal_context(body.message, body.terminal_context), config["api_url"], key, config["model"],
-            lambda command, timeout: execute_agent_command(body.session_id, command, timeout),
-            command_approver=agent_command_approver(body.session_id, body.permission_mode, approval_scope="terminal"),
-            builtin_web_search=bool(config.get("builtin_web_search", 1)),
-            mcp_tools=enabled_mcp_tools(), mcp_executor=execute_mcp_tool,
-            local_executor=lambda tool_name, arguments: agent_workspace.execute(body.session_id, tool_name, arguments),
-            local_tool_names={"initialize_host_workspace"},
-            workspace_instructions=agent_workspace.agent_instructions(body.session_id),
-            system_prompt=QUICK_FIX_SYSTEM_PROMPT,
-        )
+
+        def run_quick_fix():
+            window = detect_context_window(config["api_url"], key, config["model"], forced=bool(config.get("context_1m")))
+            return terminal_agents.chat(
+                body.session_id, agent_message_with_terminal_context(body.message, body.terminal_context), config["api_url"], key, config["model"],
+                lambda command, timeout: execute_agent_command(body.session_id, command, timeout),
+                command_approver=agent_command_approver(body.session_id, body.permission_mode, approval_scope="terminal"),
+                builtin_web_search=bool(config.get("builtin_web_search", 1)),
+                mcp_tools=enabled_mcp_tools(), mcp_executor=execute_mcp_tool,
+                local_executor=lambda tool_name, arguments: agent_workspace.execute(body.session_id, tool_name, arguments),
+                local_tool_names={"initialize_host_workspace"},
+                workspace_instructions=agent_workspace.agent_instructions(body.session_id),
+                system_prompt=QUICK_FIX_SYSTEM_PROMPT,
+                context_window=window,
+            )
+
+        return await asyncio.to_thread(run_quick_fix)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except VaultError as exc:
@@ -787,6 +794,7 @@ async def agent_chat_stream(body: AgentChatBody):
 
         def work() -> None:
             try:
+                window = detect_context_window(config["api_url"], key, config["model"], forced=bool(config.get("context_1m")))
                 result = agents.chat(
                     body.session_id, agent_message_with_terminal_context(body.message, body.terminal_context), config["api_url"], key, config["model"], execute,
                     builtin_web_search=bool(config.get("builtin_web_search", 1)),
@@ -795,6 +803,7 @@ async def agent_chat_stream(body: AgentChatBody):
                     workspace_instructions=agent_workspace.agent_instructions(body.session_id),
                     command_approver=agent_command_approver(body.session_id, body.permission_mode, emit, cancel_event),
                     on_event=emit, stream_response=True, cancel_event=cancel_event,
+                    context_window=window,
                 )
                 emit({"type": "answer", "message": result["message"], "limit_reached": bool(result.get("limit_reached"))})
             except AgentCancelled:
@@ -1050,6 +1059,7 @@ async def terminal_agent_stream(body: TerminalAgentBody):
                 message = agent_message_with_terminal_context(body.message, body.terminal_context)
                 if body.explain_only:
                     message += "\n\n本次为只读解释模式：可以执行必要的只读检查，但不要修改远程主机。"
+                window = detect_context_window(config["api_url"], key, config["model"], forced=bool(config.get("context_1m")))
                 result = terminal_agents.chat(
                     body.session_id, message, config["api_url"], key, config["model"], execute,
                     builtin_web_search=bool(config.get("builtin_web_search", 1)),
@@ -1058,7 +1068,7 @@ async def terminal_agent_stream(body: TerminalAgentBody):
                     command_approver=agent_command_approver(body.session_id, body.permission_mode, emit, cancel_event, "terminal"),
                     workspace_instructions=agent_workspace.agent_instructions(body.session_id),
                     on_event=emit, stream_response=True, system_prompt=QUICK_FIX_SYSTEM_PROMPT,
-                    cancel_event=cancel_event,
+                    cancel_event=cancel_event, context_window=window,
                 )
                 emit({"type": "answer", "message": result["message"], "limit_reached": bool(result.get("limit_reached"))})
             except AgentCancelled:

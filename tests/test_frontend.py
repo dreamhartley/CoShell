@@ -812,3 +812,16 @@ def test_agent_markdown_renders_table_after_unseparated_title():
     context = quickjs.Context()
     rendered = context.eval(dom_stub + markdown_functions + f"JSON.stringify(renderAgentChatMarkdown({markdown!r}).childNodes.map(node=>node.tag))")
     assert rendered == '["p","table"]'
+
+
+def test_agent_settings_has_forced_1m_context_toggle_below_model():
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    javascript = Path("static/app.js").read_text(encoding="utf-8")
+
+    form = html[html.index('id="agent-settings-form"'):html.index('id="settings-theme"')]
+    model_line = next(line for line in form.splitlines() if 'name="model_custom"' in line)
+    toggle_line = next(line for line in form.splitlines() if 'name="context_1m"' in line)
+    assert form.splitlines().index(toggle_line) == form.splitlines().index(model_line) + 1
+    assert "启用 1M 上下文窗口" in toggle_line
+    assert "f.elements.context_1m.checked=state.agentSettings.context_1m===true" in javascript
+    assert "context_1m:f.elements.context_1m.checked" in javascript

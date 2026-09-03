@@ -123,6 +123,8 @@ class Database:
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(agent_settings)")}
         if "builtin_web_search" not in columns:
             self._conn.execute("ALTER TABLE agent_settings ADD COLUMN builtin_web_search INTEGER NOT NULL DEFAULT 1")
+        if "context_1m" not in columns:
+            self._conn.execute("ALTER TABLE agent_settings ADD COLUMN context_1m INTEGER NOT NULL DEFAULT 0")
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(ssh_keys)")}
         if "note" not in columns:
             self._conn.execute("ALTER TABLE ssh_keys ADD COLUMN note TEXT NOT NULL DEFAULT ''")
