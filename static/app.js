@@ -208,7 +208,20 @@ async function runAgent(tab,value,context){
   renderAgentChat();try{const response=await fetch('/api/agent/quick-fix/stream',{method:'POST',headers:{'Content-Type':'application/json'},signal:tab.quickAgentAbort.signal,body:JSON.stringify({session_id:tab.sessionId,message:request.message,terminal_context:terminalContext.text||null,continue_incident:request.continueIncident,explain_only:request.explainOnly,permission_mode:tab.quickAgentPermissionMode})});if(!response.ok){let detail=response.statusText;try{detail=(await response.json()).detail||detail}catch{}throw new Error(detail)}if(!response.body)throw new Error('当前环境不支持流式响应');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const {value:chunk,done}=await reader.read();buffer+=decoder.decode(chunk||new Uint8Array(),{stream:!done});const lines=buffer.split('\n');buffer=lines.pop()||'';for(const line of lines)if(line.trim())handleTerminalAgentEvent(tab,JSON.parse(line),progress);if(done)break}if(buffer.trim())handleTerminalAgentEvent(tab,JSON.parse(buffer),progress)}catch(err){if(err.name!=='AbortError')tab.term.writeln(`\r\n\x1b[31m[Agent] ${terminalText(err.message)}\x1b[0m`);else if(!progress.cancelled)tab.term.writeln('\r\n\x1b[33m[正在停止终端 Agent…]\x1b[0m')}finally{tab.quickAgentBusy=false;tab.quickAgentAbort=null;tab.quickAgentApproval=null;tab.quickApprovalBuffer='';renderAgentChat();tab.term.write('\r\n');rawTerminalInput(tab,'\r');tab.term.focus()}
 }
 function agentEntry(tab,entry){tab.agentChat.push(entry);renderAgentChat();return entry}
-function agentProcessLabel(process){const seconds=Math.max(0,Math.round(((process.completedAt||Date.now())-process.startedAt)/1000));return `${process.status==='running'?'处理中':process.status==='failed'?'处理失败':'已处理'} ${seconds}s`}
+function agentProcessLabel(process){
+  const seconds=Math.max(0,Math.round(((process.completedAt||Date.now())-process.startedAt)/1000));
+  const m=process.metrics;
+  const status=process.status==='running'?(m?.paused?'已暂停':'处理中'):process.status==='failed'?'处理失败':process.status==='stopped'?'已停止':'已处理';
+  const parts=[status+' '+seconds+'s'];
+  if(m){
+    parts.push(m.rounds+' 轮',m.requests+' 次请求',m.completed+' 步完成');
+    if(m.failed)parts.push(m.failed+' 步失败或拒绝');
+    if(m.reported)parts.push(m.reported.toLocaleString()+' Token');
+    if(m.estimated)parts.push('估算 '+m.estimated.toLocaleString()+' Token');
+    if(m.tool&&process.status==='running')parts.push(m.tool);
+  }
+  return parts.join(' · ');
+}
 function startAgentProcess(tab){
   if(tab.agentProcessTimer)clearInterval(tab.agentProcessTimer);const process={kind:'process',id:uid(),status:'running',startedAt:Date.now(),completedAt:null,open:true,items:[],currentText:null};tab.agentProcess=process;agentEntry(tab,process);
   tab.agentProcessTimer=setInterval(()=>{if(process.status!=='running')return;const label=$(`.agent-process[data-process-id="${process.id}"] .agent-process-label`);if(label)label.textContent=agentProcessLabel(process)},1000);return process
@@ -273,12 +286,29 @@ function renderAgentChat(){
   $('#agent-session-label').textContent=tab?`${tab.title} · ${tab.status==='connected'?'已连接':'未连接'}`:'未连接终端';
   if(!tab||!tab.agentChat.length){root.innerHTML='<div class="agent-welcome"><span>✦</span><strong>SSH Agent</strong><p class="agent-welcome-prompt" aria-hidden="true"><span id="agent-welcome-prompt"></span></p></div>';startAgentWelcomeTypewriter()}
   else for(const entry of tab.agentChat){if(entry.kind==='process'){root.append(renderAgentProcess(entry));continue}const el=document.createElement('div');el.className=`agent-message ${entry.role}${entry.error?' error':''}`;el.append(renderAgentChatMarkdown(entry.text));if(entry.role==='assistant')el.append(createAgentMessageCopyButton(entry.text));root.append(el)}
+  const budget=$('#agent-budget'),pause=$('#agent-pause');
+  budget.hidden=!!tab?.agentBusy;budget.disabled=!tab||!!tab.agentRestoring;
+  budget.classList.toggle('configured',!!tab?.nextBudget);
+  budget.textContent=tab?.nextBudget?'已设预算':'预算';
+  pause.hidden=!tab?.agentBusy;
+  pause.disabled=!tab?.agentProcess?.metrics||!!tab?.controlPending||!!tab?.agentApproval||!tab?.sessionId;
+  pause.textContent=tab?.pauseRequested?(tab.agentProcess?.metrics?.paused?'继续':'取消暂停'):'暂停';
+  pause.title=tab?.pauseRequested?'继续本次任务':'当前调用结束后暂停';
   const disconnected=!tab||tab.status!=='connected'||!!tab.agentRestoring,busy=!!tab?.agentBusy||!!tab?.agentRestoring;input.disabled=disconnected||busy;send.disabled=disconnected;attach.disabled=disconnected||busy;$('#agent-history').disabled=!tab||busy;attach.setAttribute('aria-pressed',String(!!pendingContext));contextTag.classList.toggle('hidden',!pendingContext);contextTag.parentElement.classList.toggle('has-terminal-context',!!pendingContext);$('#agent-terminal-context-label').textContent=pendingContext?`已插入终端内容 ${pendingContext.lineCount}行`:'';send.classList.toggle('primary',!busy);send.classList.toggle('stop',busy);send.textContent=busy?'■':'↑';send.setAttribute('aria-label',busy?'停止当前任务':'发送');send.title=busy?'停止当前任务':'发送';renderAgentApproval(tab);renderAgentPermissionMode(tab);root.scrollTop=root.scrollHeight
 }
 function localAgentToolAction(event){if(event.tool==='workspace_list')return '列出本地目录';if(event.tool==='workspace_read')return '读取本地文件';if(event.tool==='workspace_write')return '写入本地文件';if(event.tool==='workspace_edit')return '编辑本地文件';if(event.tool==='initialize_host_workspace')return '初始化主机环境';if(event.tool==='sftp_transfer')return event.direction==='download'?'下载文件':'上传文件';if(event.tool==='workspace_root_list')return '列出共享根目录';if(event.tool==='workspace_root_read')return '读取共享文件';if(event.tool==='workspace_root_write')return '写入共享文件';if(event.tool==='workspace_root_edit')return '编辑共享文件';if(event.tool==='workspace_root_sftp_transfer')return event.direction==='download'?'下载到共享根目录':'从共享根目录上传';return '访问本地 workspace'}
 function localAgentToolText(event,phase){const action=localAgentToolAction(event),label=String(event.label||'workspace');if(phase==='start')return `正在${action}：${label}`;if(!event.success)return `${action}失败：${label}${event.error?` · ${event.error}`:''}`;const detail=event.size!==null&&event.size!==undefined?` · ${formatSize(Number(event.size)||0)}`:event.entry_count!==null&&event.entry_count!==undefined?` · ${event.entry_count} 项`:'';return `${action}完成：${label}${detail}`}
 function handleAgentChatEvent(tab,event){
   const process=tab.agentProcess;
+  if(event.type==='task_progress'&&process){
+    process.metrics=event;
+    if(event.paused)tab.pauseRequested=true;
+    renderAgentChat();return
+  }
+  if(event.type==='task_stopped'){
+    completeAgentProcess(tab,'stopped');
+    agentEntry(tab,{kind:'message',role:'assistant',text:event.message});return
+  }
   if(process?.retryItem?.status==='running'&&(event.type==='thinking_start'||event.type==='answer_delta'||event.type==='command_start'||event.type==='command_denied'||event.type==='command_approval_required'||event.type==='local_tool_prepare'||event.type==='local_tool_start'||(event.type==='activity'&&event.activity!=='retry')))settleAgentRetry(process);
   if(event.type==='thinking_start'){if(process&&!process.currentThinking){process.currentThinking={type:'thinking',status:'running',text:'正在思考'};process.items.push(process.currentThinking);renderAgentChat()}}
   else if(event.type==='command_approval_required'){tab.agentApproval={...event,source:'sidebar',submitting:false};renderAgentChat()}
@@ -307,11 +337,40 @@ function handleAgentChatEvent(tab,event){
   else if(event.type==='cancelled'){completeAgentProcess(tab,'failed');agentEntry(tab,{kind:'message',role:'assistant',text:event.message||'任务已停止'})}
   else if(event.type==='done'&&process?.status==='running'){completeAgentProcess(tab);renderAgentChat()}
 }
+const budgetDialog=$('#agent-budget-dialog'),budgetForm=$('#agent-budget-form');
+$('#agent-budget').onclick=()=>{
+  const tab=activeTab();if(!tab||tab.agentBusy)return;
+  const fields=budgetForm.elements,b=tab.nextBudget;
+  budgetForm.dataset.tab=tab.id;
+  fields.rounds.value=b?.max_rounds??500;fields.minutes.value=(b?.max_seconds??0)/60;fields.tokens.value=b?.max_tokens??0;
+  budgetDialog.showModal()
+};
+$('#agent-budget-cancel').onclick=()=>budgetDialog.close();
+budgetForm.onsubmit=e=>{
+  e.preventDefault();
+  const tab=activeTab(),f=budgetForm.elements;
+  if(tab&&tab.id===budgetForm.dataset.tab&&!tab.agentBusy){
+    tab.nextBudget={max_rounds:Number(f.rounds.value),max_seconds:Number(f.minutes.value)*60,max_tokens:Number(f.tokens.value)};
+    renderAgentChat()
+  }
+  budgetDialog.close()
+};
+$('#agent-pause').onclick=async()=>{
+  const tab=activeTab();if(!tab?.agentBusy||tab.controlPending)return;
+  const process=tab.agentProcess,pause=!tab.pauseRequested;
+  tab.controlPending=true;renderAgentChat();
+  try{
+    await api('/api/agent/task/control',{method:'POST',body:JSON.stringify({session_id:tab.sessionId,task_id:process.id,pause})});
+    if(tab.agentProcess===process&&tab.agentBusy)tab.pauseRequested=pause
+  }catch(err){if(tab.agentBusy)toast(err.message,true)}
+  finally{tab.controlPending=false;renderAgentChat()}
+};
 async function runAgentChat(tab,message){
   const runSession=tab.sessionId;
-  if(tab.agentRestoring)return;
-  if(!message.trim()||tab.agentBusy)return;tab.agentBusy=true;tab.agentAbortController=new AbortController();tab.agentActivity=null;tab.agentLocalActivities=new Map();tab.agentStreamingMessage=null;if(!tab.agentChatId)tab.agentChatId=uid();const pendingContext=tab.agentPendingContext;tab.agentPendingContext=null;agentEntry(tab,{kind:'message',role:'user',text:message.trim()});startAgentProcess(tab);renderAgentChat();
-  try{const response=await fetch('/api/agent/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},signal:tab.agentAbortController.signal,body:JSON.stringify({session_id:tab.sessionId,message:message.trim(),terminal_context:pendingContext?.text||null,permission_mode:state.sidebarAgentPermissionMode})});if(!response.ok){let detail=response.statusText;try{detail=(await response.json()).detail||detail}catch{}throw new Error(detail)}if(!response.body)throw new Error('当前环境不支持流式响应');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const {value,done}=await reader.read();if(tab.sessionId!==runSession)return;buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});const lines=buffer.split('\n');buffer=lines.pop()||'';for(const line of lines)if(line.trim())handleAgentChatEvent(tab,JSON.parse(line));if(done)break}if(buffer.trim())handleAgentChatEvent(tab,JSON.parse(buffer))}
+  if(tab.agentRestoring||!message.trim()||tab.agentBusy)return;
+  const budget=tab.nextBudget;tab.nextBudget=null;tab.pauseRequested=false;
+  tab.agentBusy=true;tab.agentAbortController=new AbortController();tab.agentActivity=null;tab.agentLocalActivities=new Map();tab.agentStreamingMessage=null;if(!tab.agentChatId)tab.agentChatId=uid();const pendingContext=tab.agentPendingContext;tab.agentPendingContext=null;agentEntry(tab,{kind:'message',role:'user',text:message.trim()});startAgentProcess(tab);renderAgentChat();
+  try{await tab.agentSave;if(tab.sessionId!==runSession)return;const response=await fetch('/api/agent/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},signal:tab.agentAbortController.signal,body:JSON.stringify({...budget,task_id:tab.agentProcess.id,chat_id:tab.agentChatId,session_id:tab.sessionId,message:message.trim(),terminal_context:pendingContext?.text||null,permission_mode:state.sidebarAgentPermissionMode})});if(!response.ok){let detail=response.statusText;try{detail=(await response.json()).detail||detail}catch{}throw new Error(detail)}if(!response.body)throw new Error('当前环境不支持流式响应');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const {value,done}=await reader.read();if(tab.sessionId!==runSession)return;buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});const lines=buffer.split('\n');buffer=lines.pop()||'';for(const line of lines)if(line.trim())handleAgentChatEvent(tab,JSON.parse(line));if(done)break}if(buffer.trim())handleAgentChatEvent(tab,JSON.parse(buffer))}
   catch(err){if(tab.sessionId!==runSession)return;if(err.name==='AbortError'){completeAgentProcess(tab,'failed');agentEntry(tab,{kind:'message',role:'assistant',text:'任务已停止'})}else{completeAgentProcess(tab,'failed');agentEntry(tab,{kind:'message',role:'assistant',error:true,text:err.message});toast(err.message,true)}}finally{tab.agentBusy=false;tab.agentAbortController=null;tab.agentActivity=null;tab.agentLocalActivities=null;tab.agentStreamingMessage=null;if(tab.agentApproval?.source==='sidebar')tab.agentApproval=null;if(tab.agentProcess?.status==='running')completeAgentProcess(tab);renderAgentChat();if(tab.sessionId===runSession)tab.agentSave=saveAgentChat(tab)}
 }
 $('#agent-chat-form').onsubmit=e=>{e.preventDefault();const tab=activeTab(),input=$('#agent-chat-input'),message=input.value;if(!tab?.sessionId)return toast('请先连接并选择一个终端',true);if(tab.agentRestoring)return;if(tab.agentBusy){tab.agentAbortController?.abort();return}if(!message.trim())return;input.value='';runAgentChat(tab,message)};

@@ -180,3 +180,12 @@ dialog::backdrop{background:#1b10238f;backdrop-filter:blur(4px)}
 .background-editor .background-slider{display:grid;grid-template-columns:56px minmax(0,1fr) 40px;align-items:center;gap:10px;margin:0;color:var(--muted)}
 .background-editor .background-slider input{width:100%;height:17px;padding:0;border:0;background:transparent;accent-color:var(--accent)}
 .background-editor .background-slider span{font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
+
+#agent-budget,#agent-pause{font-size:12px;padding:4px 8px;height:28px;border-radius:7px;white-space:nowrap}
+#agent-budget[hidden],#agent-pause[hidden]{display:none}
+#agent-budget.configured,#agent-pause{color:var(--accent);border-color:var(--accent)}
+#agent-budget-dialog{width:min(380px,94vw)}
+#agent-budget-form{display:grid;gap:14px}
+#agent-budget-form h3{margin:0}
+#agent-budget-form small{color:var(--muted);line-height:1.6}
+.agent-process-label{white-space:normal;line-height:1.6;overflow-wrap:anywhere}

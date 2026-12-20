@@ -887,3 +887,40 @@ def test_agent_reconnect_restores_before_allowing_input_and_ignores_stale_respon
     ctx.eval("resumeAgentChat(tab,true)")
     drain()
     assert ctx.eval("!!warning && !tab.agentChatId && !tab.agentChat.length && !tab.agentRestoring")
+
+
+def test_sidebar_task_budget_pause_and_progress():
+    source = Path("static/app.js").read_text(encoding="utf-8")
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    for name in ("agent-budget", "agent-budget-form", "agent-budget-dialog", "agent-pause"):
+        assert f'id="{name}"' in html
+    ctx = quickjs.Context()
+    ctx.eval("""
+        const tab={id:'tab',sessionId:'session',agentProcess:{id:'task-123'}};
+        const controls={},activeTab=()=>tab,renderAgentChat=()=>{};
+        const $=id=>controls[id]??(controls[id]={dataset:{},elements:{rounds:{},minutes:{},tokens:{}},
+          showModal(){},close(){}});
+        let body;
+        async function api(path,opts){body=JSON.parse(opts.body)}
+    """)
+    ctx.eval(source[source.index("function agentProcessLabel"):source.index("function startAgentProcess")])
+    ctx.eval(source[source.index("const budgetDialog="):source.index("async function runAgentChat(")])
+    ctx.eval("""
+        $('#agent-budget').onclick();
+        const f=budgetForm.elements;
+        f.rounds.value='4';f.minutes.value='2';f.tokens.value='32000';
+        budgetForm.onsubmit({preventDefault(){}});
+        tab.agentBusy=true;
+        $('#agent-pause').onclick();
+    """)
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("tab.nextBudget.max_seconds===120 && tab.nextBudget.max_rounds===4 && tab.nextBudget.max_tokens===32000")
+    assert ctx.eval("body.task_id==='task-123' && body.session_id==='session' && body.pause && tab.pauseRequested")
+    ctx.eval("$('#agent-pause').onclick()")
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("!body.pause && !tab.pauseRequested")
+    label = ctx.eval("""agentProcessLabel({status:'running',startedAt:Date.now(),
+      metrics:{paused:true,reported:800,estimated:50,completed:2,requests:3,rounds:2}})""")
+    assert "已暂停" in label and "800 Token" in label and "估算 50 Token" in label and "3 次请求" in label

@@ -41,6 +41,8 @@
         <div class="agent-panel-head">
           <div class="agent-panel-title"><strong>Agent</strong><span id="agent-session-label">未连接终端</span></div>
           <div class="agent-panel-actions">
+            <button id="agent-budget" type="button" title="设置下一次任务的预算" aria-haspopup="dialog">预算</button>
+            <button id="agent-pause" type="button" hidden>暂停</button>
             <button id="agent-history" class="icon-btn" type="button" title="历史会话" aria-label="历史会话" aria-haspopup="dialog"><span class="agent-history-icon" aria-hidden="true"></span></button>
             <button id="agent-new-chat" class="icon-btn" type="button" title="新建会话" aria-label="新建会话"><span class="agent-new-chat-icon" aria-hidden="true"></span></button>
           </div>
@@ -313,6 +315,16 @@
       <label id="app-prompt-field" class="hidden"><span id="app-prompt-label">输入内容</span><input id="app-prompt-input" autocomplete="off"></label>
       <div id="app-prompt-options" class="app-prompt-options hidden"></div>
       <div class="dialog-actions"><button id="app-prompt-cancel" type="button">取消</button><button id="app-prompt-submit" class="primary" type="submit">确认</button></div>
+    </form>
+  </dialog>
+  <dialog id="agent-budget-dialog" aria-labelledby="agent-budget-title">
+    <form id="agent-budget-form" class="dialog-form" autocomplete="off">
+      <h3 id="agent-budget-title">下一次任务预算</h3>
+      <label>模型轮数<input name="rounds" type="number" min="1" max="500" required></label>
+      <label>运行时间（分钟）<input name="minutes" type="number" min="0" max="1440" required></label>
+      <label>累计 Token<input name="tokens" type="number" min="0" max="100000000" required></label>
+      <small>时间和 Token 填 0 表示不限。仅对当前标签页的下一次发送有效。每次调用前检查，已发出的请求可能超出预算。服务商未返回用量时使用估算。</small>
+      <div class="dialog-actions"><button type="button" id="agent-budget-cancel">取消</button><button class="primary" type="submit">应用</button></div>
     </form>
   </dialog>
   <dialog id="agent-history-dialog" class="agent-history-dialog" aria-labelledby="agent-history-title">

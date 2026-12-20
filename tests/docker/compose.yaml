@@ -1,0 +1,29 @@
+name: coshell-lab
+x-ssh: &ssh
+  environment:
+    TEST_PUBLIC_KEY: ${COSHELL_TEST_PUBLIC_KEY:?Set a disposable SSH public key}
+  healthcheck:
+    test: ["CMD-SHELL", "test -s /etc/ssh/ssh_host_ed25519_key && /usr/sbin/sshd -t"]
+    interval: 1s
+    timeout: 3s
+    retries: 15
+
+services:
+  ubuntu:
+    <<: *ssh
+    build:
+      context: .
+      args: {BASE: "ubuntu:24.04"}
+    ports: ["127.0.0.1:${COSHELL_UBUNTU_PORT:-2222}:22"]
+  debian:
+    <<: *ssh
+    build:
+      context: .
+      args: {BASE: "debian:bookworm-slim"}
+    ports: ["127.0.0.1:${COSHELL_DEBIAN_PORT:-2223}:22"]
+  alpine:
+    <<: *ssh
+    build:
+      context: .
+      args: {BASE: "alpine:3.22"}
+    ports: ["127.0.0.1:${COSHELL_ALPINE_PORT:-2224}:22"]

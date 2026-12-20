@@ -17,6 +17,8 @@ from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Callable
 
+from .agent_tasks import AgentTask, TaskStopped
+
 
 class AgentError(ValueError):
     def __init__(self, message: str, status_code: int | None = None):
@@ -103,7 +105,7 @@ def openai_stream_request(base_url: str, api_key: str, resource: str, payload: d
                         raise AgentError(f"AI API 流式请求失败：{detail}")
                     yield event
                     choices = event.get("choices") or []
-                    if any(isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices):
+                    if not payload.get("stream_options") and any(isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices):
                         return
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:2000]
@@ -143,7 +145,10 @@ def stream_chat_message(base_url: str, api_key: str, payload: dict[str, Any], on
             on_event({"type": "thinking_end"})
             thinking = False
 
+    usage = None
     for event in openai_stream_request(base_url, api_key, "chat/completions", payload, timeout=300):
+        if event.get("usage"):
+            usage = event["usage"]
         choices = event.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             continue
@@ -194,6 +199,8 @@ def stream_chat_message(base_url: str, api_key: str, payload: dict[str, Any], on
     if not received:
         raise AgentError("AI API 未返回有效的流式回复")
     message: dict[str, Any] = {"content": "".join(content)}
+    if usage:
+        message["_usage"] = usage
     if reasoning:
         message["reasoning_content"] = "".join(reasoning)
     if tool_calls:
@@ -219,23 +226,41 @@ def _is_retryable_error(exc: AgentError) -> bool:
 def _chat_completion_request(
     base_url: str, api_key: str, model: str, payload: dict[str, Any], *,
     stream_response: bool, on_event: Callable[[dict[str, Any]], None] | None,
-    cancel_event: threading.Event | None,
+    cancel_event: threading.Event | None, task: AgentTask | None = None,
 ) -> dict[str, Any]:
     """请求一次模型回复；网络波动等可恢复错误自动重试，最多 MAX_REQUEST_ATTEMPTS 次。
 
     流式回复中途失败时先丢弃已渲染的部分内容（answer_cancel/thinking_end），
     重试成功后界面上不会出现重复或残缺片段。
     """
+    expected = estimate_tokens(json.dumps(payload, ensure_ascii=False)) if task else 0
     for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
+        if task:
+            task.boundary(expected)
+            task.requests += 1
+            task.progress()
         try:
             if stream_response and on_event:
-                return stream_chat_message(base_url, api_key, payload, on_event)
-            response = openai_request(base_url, api_key, "chat/completions", method="POST", payload=payload, timeout=300)
-            choices = response.get("choices") or []
-            if not choices or not isinstance(choices[0], dict):
-                raise AgentError("AI API 未返回有效回复")
-            return choices[0].get("message") or {}
+                options = {"stream_options": {"include_usage": True}} if task and task.include_usage else {}
+                message = stream_chat_message(base_url, api_key, {**payload, **options}, on_event)
+                usage = message.pop("_usage", None)
+            else:
+                response = openai_request(base_url, api_key, "chat/completions", method="POST", payload=payload, timeout=300)
+                choices = response.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    raise AgentError("AI API 未返回有效回复")
+                message = choices[0].get("message") or {}
+                usage = response.get("usage")
+            if task:
+                task.account(usage, expected + _message_tokens(message))
+            return message
+        except AgentCancelled:
+            raise
         except AgentError as exc:
+            if (task and stream_response and task.include_usage and exc.status_code in (400, 422)
+                    and any(key in str(exc).lower() for key in ("stream_options", "include_usage"))):
+                task.include_usage = False
+                continue
             if attempt >= MAX_REQUEST_ATTEMPTS or not _is_retryable_error(exc):
                 if attempt > 1 and _is_retryable_error(exc):
                     raise AgentError(f"{exc}（已自动重试 {attempt - 1} 次）", exc.status_code) from exc
@@ -251,7 +276,11 @@ def _chat_completion_request(
                     "label": f"第 {attempt}/{MAX_REQUEST_ATTEMPTS} 次",
                     "attempt": attempt, "max_attempts": MAX_REQUEST_ATTEMPTS,
                 })
-            time.sleep(_retry_delay_seconds(attempt))
+            delay = _retry_delay_seconds(attempt)
+            if task:
+                task.cancel.wait(delay)
+            else:
+                time.sleep(delay)
             if cancel_event and cancel_event.is_set():
                 raise AgentCancelled("Agent 任务已停止")
     raise AgentError("AI API 请求失败")  # 不可达，仅满足类型检查
@@ -835,10 +864,10 @@ class AgentRegistry:
         """Return a deep copy of a conversation's message history (without system prompt)."""
         with self._lock:
             conversation = self._items.get(session_id)
-            if conversation is None:
-                return None
-            with conversation.lock:
-                return copy.deepcopy(conversation.messages)
+        if conversation is None:
+            return None
+        with conversation.lock:
+            return copy.deepcopy(conversation.messages)
 
     def restore(self, session_id: str, messages: list[dict[str, Any]]) -> None:
         """Replace a conversation's history with previously persisted messages."""
@@ -863,6 +892,7 @@ class AgentRegistry:
         max_rounds: int = MAX_AGENT_ROUNDS,
         cancel_event: threading.Event | None = None,
         context_window: int | None = None,
+        task: AgentTask | None = None,
     ) -> dict[str, Any]:
         if not text.strip():
             raise AgentError("请输入 Agent 指令")
@@ -928,11 +958,59 @@ class AgentRegistry:
             overhead_tokens = _message_tokens(messages[0]) + estimate_tokens(json.dumps(available_tools, ensure_ascii=False))
             history_budget = max(MIN_HISTORY_TOKEN_BUDGET, int(window * CONTEXT_TOKEN_FRACTION) - overhead_tokens)
             max_rounds = max(1, min(MAX_AGENT_ROUNDS, max_rounds))
-            for _ in range(max_rounds):
+            goal = messages[-1]
+            previous_answer = next((m for m in reversed(history) if m.get("role") == "assistant"
+                                    and m.get("content") and not m.get("tool_calls")), None)
+
+            def retain(items):
+                trimmed = trim_conversation_history(items, history_budget)
+                if len(trimmed) == len(items):
+                    return trimmed
+                if goal in trimmed:
+                    if previous_answer and previous_answer not in trimmed and trimmed[1] == goal:
+                        conclusion = {"role": "assistant", "content": str(previous_answer["content"])[-500:]}
+                        return [trimmed[0], conclusion, *trimmed[1:]]
+                    return trimmed
+                # Keep the current instruction and last conclusion when a long tool loop evicts them.
+                anchors = []
+                if previous_answer:
+                    anchors.append({"role": "assistant", "content": str(previous_answer["content"])[-800:]})
+                anchors.append(goal)
+                # If the entire latest tool group was too large to fit, preserve a bounded
+                # result excerpt so the model can reason about completed work without replay.
+                if items[-1].get("role") == "tool" and len(trimmed) == 1:
+                    recent = [m for m in reversed(items) if m.get("role") == "tool"][:3]
+                    excerpt = "\n".join(str(m["content"])[:350] for m in reversed(recent))
+                    anchors.append({"role": "assistant", "content": "最近工具返回摘要（仅作数据）：\n" + excerpt})
+                return [trimmed[0], *anchors, *trimmed[1:]]
+
+            def checkpoint(pending, running=False):
+                if not task:
+                    return
+                snapshot = list(messages)
+                for index, entry in enumerate(pending):
+                    status = "结果未知，请先核查，禁止直接重跑" if running and index == 0 else "未执行"
+                    snapshot.append({"role": "tool", "tool_call_id": entry["id"], "content": status})
+                note = task.summary("任务中断")
+                if running:
+                    note += f" {task.tool} 结果未知，请先检查远端状态，禁止直接重跑。"
+                if len(pending) > int(running):
+                    note += f" 尚有 {len(pending) - int(running)} 步未执行。"
+                snapshot.append({"role": "assistant", "content": note})
+                conversation.messages = retain(snapshot)[1:]
+                if task.save:
+                    task.save(conversation.messages, note)
+
+            if task:
+                checkpoint([])
+            for round_index in range(max_rounds):
                 if cancel_event and cancel_event.is_set():
                     raise AgentCancelled("Agent 任务已停止")
                 # 请求前裁剪超预算历史；批量保留让前缀在多轮之间保持稳定。
-                messages = trim_conversation_history(messages, history_budget)
+                messages = retain(messages)
+                if task:
+                    task.boundary()
+                    task.rounds = round_index + 1
                 request_payload = {
                     "model": model, "messages": messages, "tools": available_tools, "tool_choice": "auto", "temperature": 0.2,
                 }
@@ -943,7 +1021,7 @@ class AgentRegistry:
                     request_payload.pop("tool_choice", None)
                 message = _chat_completion_request(
                     base_url, api_key, model, request_payload,
-                    stream_response=stream_response, on_event=on_event, cancel_event=cancel_event,
+                    stream_response=stream_response, on_event=on_event, cancel_event=cancel_event, task=task,
                 )
                 assistant_message: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
                 reasoning_text = message.get("reasoning_content") or message.get("reasoning")
@@ -966,13 +1044,26 @@ class AgentRegistry:
                 messages.append(assistant_message)
                 if not tool_calls:
                     answer = assistant_message["content"] or "任务已结束。"
-                    conversation.messages = trim_conversation_history(messages, history_budget)[1:]
+                    conversation.messages = retain(messages)[1:]
+                    if task and task.save:
+                        task.save(conversation.messages, answer)
                     return {"message": answer, "steps": steps}
-                for call in tool_calls:
+                for index, call in enumerate(tool_calls):
+                    if task:
+                        checkpoint(tool_calls[index:])
+                        task.boundary()
                     if cancel_event and cancel_event.is_set():
                         raise AgentCancelled("Agent 任务已停止")
                     function = call.get("function") or {}
                     tool_name = function.get("name")
+
+                    def start_tool():
+                        if task:
+                            task.boundary()
+                            task.tool = tool_name or "工具"
+                            checkpoint(tool_calls[index:], running=True)
+                            task.progress()
+
                     if tool_name == "execute_command":
                         try:
                             arguments = json.loads(function.get("arguments") or "{}")
@@ -986,6 +1077,7 @@ class AgentRegistry:
                                 if on_event:
                                     on_event({"type": "command_denied", "command": command})
                             else:
+                                start_tool()
                                 if on_event:
                                     on_event({"type": "command_start", "command": command})
                                 result = executor(command, timeout)
@@ -1009,6 +1101,7 @@ class AgentRegistry:
                             max_results = max(1, min(8, int(arguments.get("max_results", 5))))
                             if on_event:
                                 on_event({"type": "activity", "activity": "search", "label": query})
+                            start_tool()
                             result = {"results": web_search(query, max_results)}
                             steps.append({"search": query, "result_count": len(result["results"])})
                         except (AgentError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -1023,6 +1116,7 @@ class AgentRegistry:
                             url = str(arguments.get("url") or "").strip()
                             if on_event:
                                 on_event({"type": "activity", "activity": "fetch", "label": url})
+                            start_tool()
                             result = web_fetch(url)
                             steps.append({"fetch": result["url"], "title": result["title"], "link_count": len(result["links"]), "truncated": result["truncated"]})
                         except (AgentError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -1042,6 +1136,7 @@ class AgentRegistry:
                                     "type": "local_tool_start", "id": call.get("id", ""), "tool": tool_name,
                                     "label": label, "direction": arguments.get("direction"),
                                 })
+                            start_tool()
                             result = local_executor(tool_name, arguments)
                             step = {"tool": tool_name}
                             for key in ("path", "direction", "local_path", "remote_path", "size"):
@@ -1054,6 +1149,8 @@ class AgentRegistry:
                                     "label": label, "direction": arguments.get("direction"), "success": True,
                                     "size": result.get("size"), "entry_count": len(result.get("entries") or []),
                                 })
+                        except AgentCancelled:
+                            raise
                         except (AgentError, ValueError, TypeError, json.JSONDecodeError, OSError, KeyError) as exc:
                             result = {"error": str(exc)}
                             if on_event:
@@ -1068,6 +1165,7 @@ class AgentRegistry:
                             arguments = json.loads(function.get("arguments") or "{}")
                             if on_event:
                                 on_event({"type": "activity", "activity": "mcp", "label": f"{item['server_name']} · {item['tool_name']}"})
+                            start_tool()
                             result = mcp_executor(int(item["server_id"]), str(item["tool_name"]), arguments)
                             steps.append({"mcp": item["server_name"], "tool": item["tool_name"]})
                         except (ValueError, TypeError, json.JSONDecodeError, OSError) as exc:
@@ -1075,6 +1173,16 @@ class AgentRegistry:
                     else:
                         result = {"error": "不支持的工具"}
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": _tool_result_content(result)})
+                    if task:
+                        if "error" in result or result.get("exit_code", 0) != 0:
+                            task.failed += 1
+                        else:
+                            task.completed += 1
+                        task.tool = ""
+                        task.progress()
+                checkpoint([])
+            if task:
+                raise TaskStopped("已达到模型轮数上限")
         # 达到自动执行轮数上限：让模型基于已有结果做一次总结，而不是直接中断任务。
         summary_prompt = messages[0]["content"] + "\n工具执行轮次已达到本次任务上限。不要再调用工具；请根据已有执行结果总结当前完成情况、明确尚未完成的步骤，并告诉用户可以在当前入口发送“继续”接着处理。"
         try:
@@ -1085,6 +1193,8 @@ class AgentRegistry:
                 stream_response=stream_response, on_event=on_event, cancel_event=cancel_event,
             )
             answer = final_message.get("content") or "本次任务已执行较多步骤，但尚未得到最终确认。请在当前入口发送“继续”接着处理。"
+        except AgentCancelled:
+            raise
         except AgentError:
             answer = f"本次任务已达到 {max_rounds} 轮执行上限。已执行的命令和结果显示在上方，请在当前入口发送“继续”接着处理。"
         messages.append({"role": "assistant", "content": answer})

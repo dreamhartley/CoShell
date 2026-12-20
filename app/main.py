@@ -26,12 +26,13 @@ from fastapi.staticfiles import StaticFiles
 
 from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request
 from .agent_permissions import AgentApprovalRegistry, classify_dangerous_command
+from .agent_tasks import AgentTask, TaskRegistry, TaskStopped
 from .agent_workspace import AgentWorkspace
 from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, restore_tables
 from .database import Database
 from .device_secrets import DeviceSecretError, protect as protect_device_secret, unprotect as unprotect_device_secret
 from .mcp import MCPError, call_tool as call_mcp_tool, list_tools as list_mcp_tools, search_tools
-from .schemas import AgentApprovalBody, AgentChatBody, AgentChatRestoreBody, AgentChatSaveBody, AgentModelsBody, AgentSessionBody, AgentSettingsBody, ChmodBody, EditorSaveBody, MCPEnabledBody, MCPServerBody, PasswordBody, PathBody, SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, ServerBody, ShortcutBody, TabBody, TerminalAgentBody, TransferBody, TrustBody, UploadInitBody
+from .schemas import AgentTaskControl, AgentApprovalBody, AgentChatBody, AgentChatRestoreBody, AgentChatSaveBody, AgentModelsBody, AgentSessionBody, AgentSettingsBody, ChmodBody, EditorSaveBody, MCPEnabledBody, MCPServerBody, PasswordBody, PathBody, SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, ServerBody, ShortcutBody, TabBody, TerminalAgentBody, TransferBody, TrustBody, UploadInitBody
 from .searxng_backend import SearxNGService
 from .ssh import SFTP_OP_TIMEOUT, SFTP_STREAM_TIMEOUT, TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, clean_remote_path, copy_recursive, create_ssh_key_pair, detect_remote_os, file_info, parse_private_key, remove_recursive, save_ssh_key_pair, sftp_timeout, with_sftp_lock, write_remote_file
 from .updater import application_info
@@ -48,6 +49,7 @@ sessions = SessionRegistry(db)
 uploads = UploadRegistry()
 downloads = DownloadRegistry()
 agents = AgentRegistry()
+sidebar_tasks = TaskRegistry()
 terminal_agents = AgentRegistry()
 agent_approvals = AgentApprovalRegistry()
 agent_workspace = AgentWorkspace(DATA / "workspace", sessions.get)
@@ -684,6 +686,7 @@ def agent_workspace_executor(
     session_id: str,
     emit,
     cancel_event: threading.Event | None = None,
+    before_shared_access=None,
 ):
     """Build a task-scoped local tool executor with an explicit shared-root gate."""
     root_access_approved = False
@@ -709,6 +712,8 @@ def agent_workspace_executor(
             emit({"type": "command_approval_resolved", "approval_id": approval_id, "approved": approved})
             if not approved:
                 raise PermissionError("用户拒绝访问共享 workspace 根目录")
+            if before_shared_access:
+                before_shared_access()
             root_access_approved = True
         return agent_workspace.execute(session_id, tool_name, arguments)
 
@@ -764,11 +769,19 @@ async def agent_chat(body: AgentChatBody):
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.post("/api/agent/task/control")
+def control_agent_task(body: AgentTaskControl):
+    if not sidebar_tasks.control(body.session_id, body.task_id, body.pause):
+        raise HTTPException(409, "任务已结束或连接已更换")
+    return {"ok": True}
+
+
 @app.post("/api/agent/chat/stream")
 async def agent_chat_stream(body: AgentChatBody):
     """Stream the persistent sidebar conversation without writing into the terminal."""
     try:
-        sessions.get(body.session_id)
+        session = sessions.get(body.session_id)
+        owner = chat_owner(body.session_id)
         config = agent_setting_row()
         if not config:
             raise AgentError("请先在设置中配置 Agent")
@@ -789,6 +802,34 @@ async def agent_chat_stream(body: AgentChatBody):
         def emit(event: dict[str, Any]) -> None:
             loop.call_soon_threadsafe(queue.put_nowait, event)
 
+        def validate():
+            try:
+                current = sessions.get(body.session_id)
+            except KeyError as exc:
+                raise TaskStopped("SSH 连接已断开") from exc
+            if current is not session:
+                raise TaskStopped("连接已更换")
+
+        previous = None
+
+        def save_checkpoint(messages, note):
+            nonlocal previous
+            if not body.chat_id or cancel_event.is_set():
+                return
+            validate()
+            if previous is None:
+                row = db.fetchone("SELECT display FROM agent_chats WHERE id=? AND server_id=?", (body.chat_id, owner))
+                previous = _chat_json_entries(row["display"]) if row else []
+                previous.append({"kind": "message", "role": "user", "text": body.message})
+            display = [*previous, {"kind": "message", "role": "assistant", "text": note}]
+            try:
+                store_agent_chat(body.chat_id, owner, display, messages)
+            except HTTPException as exc:
+                raise TaskStopped(str(exc.detail)) from exc
+
+        run = AgentTask(emit, cancel_event, validate, seconds=body.max_seconds, tokens=body.max_tokens,
+                        save=save_checkpoint if body.chat_id else None)
+
         def execute(command: str, timeout: int) -> dict[str, Any]:
             return execute_agent_command(
                 body.session_id, command, timeout,
@@ -798,23 +839,30 @@ async def agent_chat_stream(body: AgentChatBody):
 
         def work() -> None:
             try:
+                if not sidebar_tasks.start(body.session_id, body.task_id, run):
+                    raise TaskStopped("当前连接已有运行中的任务")
+                run.progress()
+                run.boundary()
                 window = detect_context_window(config["api_url"], key, config["model"], forced=bool(config.get("context_1m")))
                 result = agents.chat(
                     body.session_id, agent_message_with_terminal_context(body.message, body.terminal_context), config["api_url"], key, config["model"], execute,
                     builtin_web_search=bool(config.get("builtin_web_search", 1)),
                     mcp_tools=tools, mcp_executor=execute_mcp_tool,
-                    local_executor=agent_workspace_executor(body.session_id, emit, cancel_event),
+                    local_executor=agent_workspace_executor(body.session_id, emit, cancel_event, run.boundary),
                     workspace_instructions=agent_workspace.agent_instructions(body.session_id),
                     command_approver=agent_command_approver(body.session_id, body.permission_mode, emit, cancel_event),
                     on_event=emit, stream_response=True, cancel_event=cancel_event,
-                    context_window=window,
+                    context_window=window, max_rounds=body.max_rounds, task=run,
                 )
                 emit({"type": "answer", "message": result["message"], "limit_reached": bool(result.get("limit_reached"))})
+            except TaskStopped as exc:
+                emit({"type": "task_stopped", "message": run.summary(str(exc))})
             except AgentCancelled:
                 emit({"type": "cancelled", "message": "任务已停止"})
             except (AgentError, VaultError, KeyError, ValueError, OSError) as exc:
                 emit({"type": "error", "message": str(exc)})
             finally:
+                sidebar_tasks.finish(body.session_id, run)
                 emit({"type": "done"})
 
         task = asyncio.create_task(asyncio.to_thread(work))
@@ -982,23 +1030,27 @@ def list_agent_chats(server_id: int = 0, session_id: str | None = None):
 
 @app.put("/api/agent/chats")
 def save_agent_chat(body: AgentChatSaveBody):
-    display_json = json.dumps(body.display, ensure_ascii=False, separators=(",", ":"))
+    owner = chat_owner(body.session_id)
+    store_agent_chat(body.chat_id, owner, body.display, agents.messages(body.session_id) or [])
+    _schedule_agent_chat_title(body.chat_id)
+    return {"ok": True}
+
+
+def store_agent_chat(chat_id, owner, display, messages):
+    display_json = json.dumps(display, ensure_ascii=False, separators=(",", ":"))
     if len(display_json.encode("utf-8")) > AGENT_CHAT_MAX_DISPLAY_BYTES:
         raise HTTPException(413, "会话内容过大，无法保存到历史记录")
-    owner = chat_owner(body.session_id)
-    context_json = json.dumps(agents.messages(body.session_id) or [], ensure_ascii=False, separators=(",", ":"))
+    context_json = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     saved = db.execute(
         "INSERT INTO agent_chats (id, server_id, title, display, context, created_at, updated_at) VALUES (?,?,?,?,?,?,?) "
         "ON CONFLICT(id) DO UPDATE SET display=excluded.display, "
         "context=excluded.context, updated_at=excluded.updated_at WHERE agent_chats.server_id=excluded.server_id",
-        (body.chat_id, owner, "",
+        (chat_id, owner, "",
          display_json, context_json, now, now),
     )
     if not saved.rowcount:
         raise HTTPException(409, "会话不属于当前主机")
-    _schedule_agent_chat_title(body.chat_id)
-    return {"ok": True}
 
 
 @app.post("/api/agent/chats/{chat_id}/restore")
@@ -1130,6 +1182,7 @@ def drop_session(session: SSHSession) -> None:
     the session unblocks every pending request so callers fail fast with 410
     instead of hanging.
     """
+    sidebar_tasks.disconnect(session.id)
     uploads.close_for_session(session.id)
     agents.clear(session.id)
     terminal_agents.clear(session.id)
@@ -1693,6 +1746,7 @@ async def terminal_socket(ws: WebSocket):
         except Exception: pass
     finally:
         if session:
+            sidebar_tasks.disconnect(session.id)
             uploads.close_for_session(session.id)
             agents.clear(session.id)
             terminal_agents.clear(session.id)
