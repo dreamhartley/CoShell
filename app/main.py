@@ -941,7 +941,7 @@ def _schedule_agent_chat_title(chat_id: str) -> None:
 @app.get("/api/agent/chats")
 def list_agent_chats(server_id: int = 0):
     rows = db.fetchall(
-        "SELECT id, title, model, display, created_at, updated_at FROM agent_chats WHERE server_id=? ORDER BY updated_at DESC, created_at DESC",
+        "SELECT id, title, display, created_at, updated_at FROM agent_chats WHERE server_id=? ORDER BY updated_at DESC, created_at DESC",
         (server_id,),
     )
     with _chat_title_lock:
@@ -954,7 +954,6 @@ def list_agent_chats(server_id: int = 0):
             "title": title or _chat_display_preview(row["display"]),
             "titled": bool(title),
             "generating": row["id"] in generating,
-            "model": row["model"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         })
@@ -967,14 +966,13 @@ def save_agent_chat(body: AgentChatSaveBody):
     if len(display_json.encode("utf-8")) > AGENT_CHAT_MAX_DISPLAY_BYTES:
         raise HTTPException(413, "会话内容过大，无法保存到历史记录")
     context_json = json.dumps(agents.messages(body.session_id) or [], ensure_ascii=False, separators=(",", ":"))
-    config = agent_setting_row()
     existing = db.fetchone("SELECT title FROM agent_chats WHERE id=?", (body.chat_id,))
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     db.execute(
-        "INSERT INTO agent_chats (id, server_id, title, model, display, context, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, model=excluded.model, display=excluded.display, "
+        "INSERT INTO agent_chats (id, server_id, title, display, context, created_at, updated_at) VALUES (?,?,?,?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, display=excluded.display, "
         "context=excluded.context, updated_at=excluded.updated_at",
-        (body.chat_id, body.server_id, (existing["title"] if existing else "") or "", config["model"] if config else "",
+        (body.chat_id, body.server_id, (existing["title"] if existing else "") or "",
          display_json, context_json, now, now),
     )
     _schedule_agent_chat_title(body.chat_id)
@@ -987,7 +985,7 @@ def restore_agent_chat(chat_id: str, body: AgentChatRestoreBody):
         sessions.get(body.session_id)
     except KeyError as exc:
         raise HTTPException(404, "终端会话不存在，请先连接服务器") from exc
-    row = db.fetchone("SELECT title, model, display, context FROM agent_chats WHERE id=?", (chat_id,))
+    row = db.fetchone("SELECT title, display, context FROM agent_chats WHERE id=?", (chat_id,))
     if not row:
         raise HTTPException(404, "历史会话不存在或已被删除")
     agents.restore(body.session_id, _chat_json_entries(row["context"] or "[]"))
@@ -996,7 +994,6 @@ def restore_agent_chat(chat_id: str, body: AgentChatRestoreBody):
     return {
         "id": chat_id,
         "title": (row["title"] or "").strip() or _chat_display_preview(row["display"] or "[]"),
-        "model": row["model"],
         "display": _chat_json_entries(row["display"] or "[]"),
     }
 

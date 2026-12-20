@@ -153,7 +153,6 @@ dialog::backdrop{background:#1b10238f;backdrop-filter:blur(4px)}
 .agent-history-item-title.pending{border-radius:5px;color:var(--muted);background:linear-gradient(100deg,transparent 25%,color-mix(in srgb,var(--accent) 18%,transparent) 50%,transparent 75%);background-size:220% 100%;animation:agent-flow 1.8s linear infinite}
 .agent-history-badge{flex:none;padding:1px 6px;border:1px solid color-mix(in srgb,var(--accent) 40%,var(--border));border-radius:6px;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);font-size:10px;font-weight:500}
 .agent-history-item-meta{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:11px}
-.agent-history-model{max-width:50%;overflow:hidden;padding:1px 6px;border-radius:5px;background:color-mix(in srgb,var(--panel) 55%,transparent);text-overflow:ellipsis;white-space:nowrap}
 .agent-history-time{flex:none}
 .agent-history-delete{display:grid;flex:none;width:26px;height:26px;place-items:center;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted)}
 .agent-history-delete::before{content:"";width:14px;height:14px;background:currentColor;mask:url("/static/icons/trash.svg") center/contain no-repeat;-webkit-mask:url("/static/icons/trash.svg") center/contain no-repeat}

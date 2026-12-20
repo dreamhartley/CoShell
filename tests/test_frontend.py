@@ -825,3 +825,12 @@ def test_agent_settings_has_forced_1m_context_toggle_below_model():
     assert "启用 1M 上下文窗口" in toggle_line
     assert "f.elements.context_1m.checked=state.agentSettings.context_1m===true" in javascript
     assert "context_1m:f.elements.context_1m.checked" in javascript
+
+
+def test_agent_history_does_not_display_model():
+    """会话与模型分离：历史会话列表不再渲染模型标签。"""
+    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    stylesheet = Path("static/app.css").read_text(encoding="utf-8")
+    assert "item.model" not in javascript
+    assert "agent-history-model" not in javascript
+    assert "agent-history-model" not in stylesheet

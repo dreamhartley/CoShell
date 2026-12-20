@@ -1556,10 +1556,42 @@ def test_database_additive_columns_exist(tmp_path):
     db = Database(tmp_path / "new.db")
     server_columns = {row["name"] for row in db.fetchall("PRAGMA table_info(servers)")}
     agent_columns = {row["name"] for row in db.fetchall("PRAGMA table_info(agent_settings)")}
+    chat_columns = {row["name"] for row in db.fetchall("PRAGMA table_info(agent_chats)")}
     assert "ssh_key_id" in server_columns
     assert "os_type" in server_columns
     assert "builtin_web_search" in agent_columns
     assert "context_1m" in agent_columns
+    assert "model" not in chat_columns
+    db.close()
+
+
+def test_agent_chats_model_column_dropped_from_legacy_database(tmp_path):
+    legacy = sqlite3.connect(tmp_path / "legacy.db")
+    legacy.executescript(
+        """
+        CREATE TABLE agent_chats (
+            id TEXT PRIMARY KEY,
+            server_id INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            display TEXT NOT NULL DEFAULT '[]',
+            context TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    legacy.execute(
+        "INSERT INTO agent_chats (id,server_id,title,model,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ("chat-legacy", 1, "旧会话", "old-model", "[]", "[]", "2026-08-16 10:00:00", "2026-08-16 10:00:00"),
+    )
+    legacy.commit()
+    legacy.close()
+
+    db = Database(tmp_path / "legacy.db")  # 打开旧库即迁移
+    columns = {row["name"] for row in db.fetchall("PRAGMA table_info(agent_chats)")}
+    assert "model" not in columns
+    assert db.fetchone("SELECT id,title FROM agent_chats") == {"id": "chat-legacy", "title": "旧会话"}
     db.close()
 
 
@@ -1577,6 +1609,26 @@ def test_backup_accepts_legacy_agent_settings_without_context_1m(tmp_path):
     target = Database(tmp_path / "target.db")
     assert restore_backup(target, legacy_bytes)["agent_settings"] == 1
     assert target.fetchone("SELECT api_url,model,context_1m FROM agent_settings") == {"api_url": "https://api.test/v1", "model": "m", "context_1m": 0}
+    source.close()
+    target.close()
+
+
+def test_backup_accepts_legacy_agent_chats_with_model(tmp_path):
+    """旧版备份把会话绑定模型；还原时丢弃该字段，会话内容保持不变。"""
+    source = Database(tmp_path / "source.db")
+    source.execute(
+        "INSERT INTO agent_chats (id,server_id,title,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        ("chat-legacy", 3, "旧会话", "[]", "[]", "2026-08-16 10:00:00", "2026-08-16 10:00:00"),
+    )
+    legacy = json.loads(create_backup(source))
+    legacy["tables"]["agent_chats"][0]["model"] = "old-model"
+    legacy_bytes = json.dumps(legacy).encode()
+
+    assert parse_backup(legacy_bytes)["agent_chats"][0].get("model") is None
+
+    target = Database(tmp_path / "target.db")
+    assert restore_backup(target, legacy_bytes)["agent_chats"] == 1
+    assert target.fetchone("SELECT id,title FROM agent_chats") == {"id": "chat-legacy", "title": "旧会话"}
     source.close()
     target.close()
 
@@ -1733,6 +1785,8 @@ def test_agent_chat_history_save_list_restore_delete(monkeypatch, tmp_path):
     assert items[0]["titled"] is False
     assert items[0]["generating"] is False
     assert items[0]["created_at"]
+    assert "model" not in items[0]  # 会话与模型分离：历史会话不再记录使用过的模型
+    assert "model" not in database.fetchone("SELECT * FROM agent_chats WHERE id='chat-history-0001'")
     assert main_app.list_agent_chats(server_id=8)["items"] == []
 
     # 再次保存不会覆盖已生成的标题
@@ -1761,6 +1815,7 @@ def test_agent_chat_history_save_list_restore_delete(monkeypatch, tmp_path):
     restored = main_app.restore_agent_chat("chat-history-0001", AgentChatRestoreBody(session_id=session_id))
     assert restored["title"] == "人工标题"
     assert restored["display"][0]["text"] == "查看 nginx 状态"
+    assert "model" not in restored
     assert main_app.agents.messages(session_id) == context
 
     with pytest.raises(HTTPException) as exc:
@@ -1780,8 +1835,8 @@ def test_agent_chat_title_generation_and_fallback(monkeypatch, tmp_path):
     database = Database(tmp_path / "webssh.db")
     monkeypatch.setattr(main_app, "db", database)
     database.execute(
-        "INSERT INTO agent_chats (id,server_id,title,model,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-        ("chat-title-0001", 3, "", "test-model",
+        "INSERT INTO agent_chats (id,server_id,title,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        ("chat-title-0001", 3, "",
          json.dumps([
              {"kind": "message", "role": "user", "text": "服务器磁盘满了怎么办"},
              {"kind": "message", "role": "assistant", "text": "可以清理日志并扩容"},
@@ -1789,8 +1844,8 @@ def test_agent_chat_title_generation_and_fallback(monkeypatch, tmp_path):
          "[]", "2026-08-16 10:00:00", "2026-08-16 10:00:00"),
     )
     database.execute(
-        "INSERT INTO agent_chats (id,server_id,title,model,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-        ("chat-title-0002", 3, "", "glm-5.2",
+        "INSERT INTO agent_chats (id,server_id,title,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        ("chat-title-0002", 3, "",
          json.dumps([{"kind": "message", "role": "user", "text": "帮我看看服务器的内存占用情况并给出清理建议"}], ensure_ascii=False),
          "[]", "2026-08-16 10:00:00", "2026-08-16 10:00:00"),
     )
@@ -1822,8 +1877,8 @@ def test_agent_chat_title_generation_and_fallback(monkeypatch, tmp_path):
 
     # 生成失败时保留空标题（列表动态回退为首条用户消息预览），不把回退值写死
     database.execute(
-        "INSERT INTO agent_chats (id,server_id,title,model,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-        ("chat-title-0003", 3, "", "test-model",
+        "INSERT INTO agent_chats (id,server_id,title,display,context,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+        ("chat-title-0003", 3, "",
          json.dumps([{"kind": "message", "role": "user", "text": "帮我看看服务器的内存占用情况并给出清理建议"}], ensure_ascii=False),
          "[]", "2026-08-16 10:00:00", "2026-08-16 10:00:00"),
     )

@@ -92,7 +92,6 @@ CREATE TABLE IF NOT EXISTS agent_chats (
     id TEXT PRIMARY KEY,
     server_id INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL DEFAULT '',
-    model TEXT NOT NULL DEFAULT '',
     display TEXT NOT NULL DEFAULT '[]',
     context TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
@@ -128,6 +127,13 @@ class Database:
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(ssh_keys)")}
         if "note" not in columns:
             self._conn.execute("ALTER TABLE ssh_keys ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        # 会话与模型分离：历史会话不再记录使用过的模型，删除旧库中的 model 列。
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(agent_chats)")}
+        if "model" in columns:
+            try:
+                self._conn.execute("ALTER TABLE agent_chats DROP COLUMN model")
+            except sqlite3.OperationalError:
+                pass  # 旧版 SQLite 不支持 DROP COLUMN 时保留空置列，代码已不再读写
         self._conn.commit()
 
     def execute(self, sql: str, values: Iterable[Any] = ()) -> sqlite3.Cursor:

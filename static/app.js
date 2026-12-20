@@ -347,7 +347,6 @@ function renderAgentHistoryList(tab,items){
     titleRow.append(title);
     if(current){const badge=document.createElement('span');badge.className='agent-history-badge';badge.textContent='当前会话';titleRow.append(badge)}
     const meta=document.createElement('div');meta.className='agent-history-item-meta';
-    if(item.model){const model=document.createElement('span');model.className='agent-history-model';model.textContent=item.model;meta.append(model)}
     const time=document.createElement('span');time.className='agent-history-time';time.textContent=String(item.created_at||'').slice(0,16);meta.append(time);
     main.append(titleRow,meta);
     const del=document.createElement('button');del.type='button';del.className='agent-history-delete';del.title='删除会话';del.setAttribute('aria-label','删除会话');
