@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import posixpath
@@ -308,14 +309,101 @@ def open_transfer_client(session: SSHSession) -> Iterator[paramiko.SFTPClient | 
             pass
 
 
+class RemoteWrite:
+    """Stage a file in the target directory. The caller holds the session SFTP lock."""
+
+    def __init__(self, sftp: paramiko.SFTPClient, path: str, overwrite: bool):
+        self.sftp = sftp
+        self.path = path
+        self.overwrite = overwrite
+        self.temporary = posixpath.join(posixpath.dirname(path), f".coshell-{secrets.token_hex(12)}.tmp")
+        current = self._target()
+        self.file = sftp.open(self.temporary, "wx")
+        try:
+            if current is not None:
+                self.sftp.chmod(self.temporary, 0o600)
+            self.file.set_pipelined(True)
+        except Exception:
+            self.abort()
+            raise
+
+    def _target(self):
+        try:
+            current = self.sftp.lstat(self.path)
+        except FileNotFoundError:
+            return None
+        if not self.overwrite:
+            raise FileExistsError("目标文件已存在")
+        if not stat.S_ISREG(current.st_mode):
+            raise ValueError("只能覆盖普通文件，请检查目标是否为目录或符号链接")
+        return current
+
+    def abort(self):
+        try:
+            self.file.close()
+        except Exception:
+            pass
+        try:
+            self.sftp.remove(self.temporary)
+        except Exception:
+            pass
+
+    def commit(self, size: int):
+        self.file.close()
+        if self.sftp.stat(self.temporary).st_size != size:
+            raise ValueError("远端文件大小校验失败")
+        current = self._target()
+        if current is None:
+            # Standard SFTP rename rejects a destination created concurrently.
+            self.sftp.rename(self.temporary, self.path)
+            return
+        self.sftp.chmod(self.temporary, current.st_mode & 0o777)
+        replace = getattr(self.sftp, "posix_rename", None)
+        if replace:
+            try:
+                replace(self.temporary, self.path)
+                return
+            except OSError as exc:
+                # Never retry an ambiguous network/permission failure as a replacement.
+                reason = str(exc).lower()
+                if exc.errno != getattr(errno, "ENOTSUP", -1) and "unsupported" not in reason and "not supported" not in reason:
+                    raise
+        backup = self.temporary + ".bak"
+        self.sftp.rename(self.path, backup)
+        try:
+            self.sftp.rename(self.temporary, self.path)
+        except Exception:
+            try:
+                self.sftp.rename(backup, self.path)
+            except Exception as exc:
+                raise OSError(f"覆盖失败且无法自动恢复，原文件备份位于 {backup}") from exc
+            raise
+        try:
+            self.sftp.remove(backup)
+        except OSError:
+            pass
+
+
+def write_remote_file(sftp: paramiko.SFTPClient, path: str, overwrite: bool, source, size: int | None = None):
+    staged = RemoteWrite(sftp, path, overwrite)
+    written = 0
+    try:
+        while chunk := source.read(256 * 1024):
+            staged.file.write(chunk)
+            written += len(chunk)
+        staged.commit(written if size is None else size)
+    except Exception:
+        staged.abort()
+        raise
+
+
 @dataclass
 class UploadSession:
     id: str
     ssh_session_id: str
     path: str
     expected_size: int
-    sftp: paramiko.SFTPClient
-    remote: paramiko.SFTPFile
+    staged: RemoteWrite
     written: int = 0
     updated_at: float = 0
 
@@ -328,15 +416,8 @@ class UploadRegistry:
         self._lock = threading.RLock()
 
     def create(self, ssh_session_id: str, sftp: paramiko.SFTPClient, path: str, size: int, overwrite: bool) -> UploadSession:
-        if not overwrite:
-            try:
-                sftp.lstat(path)
-                raise FileExistsError("目标文件已存在")
-            except FileNotFoundError:
-                pass
-        remote = sftp.open(path, "wb")
-        remote.set_pipelined(True)
-        item = UploadSession(secrets.token_urlsafe(20), ssh_session_id, path, size, sftp, remote, updated_at=time.time())
+        staged = RemoteWrite(sftp, path, overwrite)
+        item = UploadSession(secrets.token_urlsafe(20), ssh_session_id, path, size, staged, updated_at=time.time())
         with self._lock:
             self._items[item.id] = item
         return item
@@ -348,8 +429,10 @@ class UploadRegistry:
                 raise KeyError("上传任务不存在或已过期")
             if offset != item.written:
                 raise ValueError(f"上传偏移不匹配，期望 {item.written}")
-            item.remote.write(chunk)
-            item.remote.flush()
+            if offset + len(chunk) > item.expected_size:
+                raise ValueError("上传内容超过声明大小")
+            item.staged.file.write(chunk)
+            item.staged.file.flush()
             item.written += len(chunk)
             item.updated_at = time.time()
             return item
@@ -360,25 +443,19 @@ class UploadRegistry:
         if not item:
             raise KeyError("上传任务不存在或已过期")
         try:
-            item.remote.close()
+            if item.written != item.expected_size:
+                raise ValueError("上传大小校验失败")
+            item.staged.commit(item.expected_size)
         except Exception:
-            self._remove_partial(item)
+            item.staged.abort()
             raise
-        if item.written != item.expected_size:
-            self._remove_partial(item)
-            raise ValueError("上传大小校验失败")
         return item
 
-    def abort(self, upload_id: str, sftp: paramiko.SFTPClient | None = None) -> None:
+    def abort(self, upload_id: str) -> None:
         with self._lock:
             item = self._items.pop(upload_id, None)
         if item:
-            try: item.remote.close()
-            except Exception: pass
-            remover = sftp or item.sftp
-            if remover:
-                try: remover.remove(item.path)
-                except Exception: pass
+            item.staged.abort()
 
     def session_id_of(self, upload_id: str) -> str:
         """Map an upload id back to its SSH session (404 for expired tasks)."""
@@ -393,17 +470,6 @@ class UploadRegistry:
             ids = [key for key, item in self._items.items() if item.ssh_session_id == ssh_session_id]
         for upload_id in ids:
             self.abort(upload_id)
-
-    @staticmethod
-    def _remove_partial(item: UploadSession) -> None:
-        try:
-            item.remote.close()
-        except Exception:
-            pass
-        try:
-            item.sftp.remove(item.path)
-        except Exception:
-            pass
 
 
 @dataclass

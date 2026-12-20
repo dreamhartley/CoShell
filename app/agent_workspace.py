@@ -20,6 +20,7 @@ from .ssh import (
     clean_remote_path,
     open_transfer_client,
     sftp_timeout,
+    write_remote_file,
 )
 
 
@@ -458,45 +459,10 @@ class AgentWorkspace:
         if size > MAX_SFTP_TRANSFER:
             raise ValueError("Agent SFTP 单个文件不能超过 512 MiB")
         session = self.session_getter(session_id)
-        directory, name = posixpath.dirname(remote) or ".", posixpath.basename(remote)
-        if not name or name in (".", ".."):
+        if posixpath.basename(remote) in ("", ".", ".."):
             raise ValueError("远端目标必须是完整文件路径")
-        temporary = posixpath.join(directory, f".{name}.agent-{secrets.token_hex(6)}.tmp")
-        try:
-            # The SFTP channel is shared with the file panel; paramiko clients
-            # are not thread-safe, so transfers must hold the session lock and
-            # run with the stream timeout (slow links must not trip the
-            # quick-op bound and corrupt the channel).
-            with session.sftp_lock, sftp_timeout(session, SFTP_STREAM_TIMEOUT):
-                sftp = session.sftp
-                if not overwrite:
-                    try:
-                        sftp.lstat(remote)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise FileExistsError("远端文件已存在；确认后可设置 overwrite=true")
-                with local.open("rb") as source, sftp.open(temporary, "wb") as destination:
-                    if hasattr(destination, "set_pipelined"):
-                        destination.set_pipelined(True)
-                    while chunk := source.read(TRANSFER_CHUNK):
-                        destination.write(chunk)
-                try:
-                    sftp.posix_rename(temporary, remote)
-                except (AttributeError, OSError):
-                    if overwrite:
-                        try:
-                            sftp.remove(remote)
-                        except FileNotFoundError:
-                            pass
-                    sftp.rename(temporary, remote)
-        except Exception:
-            try:
-                with session.sftp_lock:
-                    session.sftp.remove(temporary)
-            except OSError:
-                pass
-            raise
+        with session.sftp_lock, sftp_timeout(session, SFTP_STREAM_TIMEOUT), local.open("rb") as source:
+            write_remote_file(session.sftp, remote, overwrite, source, size)
         return {
             "direction": "upload", "local_path": self._relative(local, root), "remote_path": remote, "size": size
         }

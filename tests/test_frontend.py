@@ -834,3 +834,56 @@ def test_agent_history_does_not_display_model():
     assert "item.model" not in javascript
     assert "agent-history-model" not in javascript
     assert "agent-history-model" not in stylesheet
+
+
+def test_backup_json_attachment_is_downloadable():
+    source = Path("static/app.js").read_text(encoding="utf-8")
+    ctx = quickjs.Context()
+    ctx.eval(source[source.index("async function api("):source.index("function toast(")])
+    ctx.eval("""
+        class FormData {}
+        let attachment=true, downloaded=false, parsed=false;
+        async function fetch(){
+          return {ok:true, headers:{get:name=>name==='content-type'?'application/json':attachment?'attachment; filename="backup.json"':''},
+                  blob:()=>{downloaded=true}, json:()=>{parsed=true}};
+        }
+        api('/api/backup').then(res=>res.blob());
+    """)
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("downloaded && !parsed")
+    ctx.eval("attachment=false; api('/api/servers')")
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("parsed")
+
+
+def test_agent_reconnect_restores_before_allowing_input_and_ignores_stale_response():
+    source = Path("static/app.js").read_text(encoding="utf-8")
+    assert "resumeAgentChat(tab,m.host_changed)" in source
+    ctx = quickjs.Context()
+    ctx.eval(source[source.index("function agentHistoryQuery("):source.index("function renderAgentHistoryList(")])
+    ctx.eval("""
+        const tab={sessionId:'new',agentChatId:'chat-123',agentChat:[]};
+        let finish,body,warning;
+        function api(path,opts){body=JSON.parse(opts.body);return new Promise(resolve=>finish=resolve)}
+        function renderAgentChat(){}
+        function toast(msg){warning=msg}
+        resumeAgentChat(tab,false);
+    """)
+    def drain():
+        while ctx.execute_pending_job():
+            pass
+    drain()
+    assert ctx.eval("tab.agentRestoring && body.session_id==='new' && agentHistoryQuery(tab)==='session_id=new'")
+    ctx.eval("finish({display:['restored']})")
+    drain()
+    assert ctx.eval("!tab.agentRestoring && tab.agentChat[0]==='restored'")
+    ctx.eval("resumeAgentChat(tab,false)")
+    drain()
+    ctx.eval("tab.sessionId='another';finish({display:['stale']})")
+    drain()
+    assert ctx.eval("tab.agentChat[0]==='restored'")
+    ctx.eval("resumeAgentChat(tab,true)")
+    drain()
+    assert ctx.eval("!!warning && !tab.agentChatId && !tab.agentChat.length && !tab.agentRestoring")

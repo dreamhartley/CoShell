@@ -6,17 +6,17 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from .database import Database
+from .database import Database, clean_chat_context
 
 
 FORMAT = "light-ssh-terminal-backup"
 VERSION = 1
-MAX_BACKUP_BYTES = 16 * 1024 * 1024
+MAX_BACKUP_BYTES = 128 * 1024 * 1024
 
 # Order is significant: parent tables precede tables that reference them.
 TABLES: dict[str, tuple[str, ...]] = {
     "vault": ("id", "salt", "verifier", "created_at"),
-    "ssh_keys": ("id", "name", "key_type", "fingerprint", "private_key_enc", "passphrase_enc", "created_at"),
+    "ssh_keys": ("id", "name", "key_type", "fingerprint", "private_key_enc", "passphrase_enc", "note", "created_at"),
     "servers": ("id", "name", "host", "port", "username", "auth_type", "password_enc", "private_key_enc", "passphrase_enc", "note", "os_type", "last_connected_at", "created_at", "updated_at", "ssh_key_id"),
     "shortcuts": ("id", "name", "command", "group_name", "sort_order", "created_at", "updated_at"),
     "host_keys": ("host", "port", "algorithm", "fingerprint", "key_base64", "trusted_at"),
@@ -62,14 +62,20 @@ def create_backup(db: Database) -> bytes:
             for table, columns in TABLES.items()
         },
     }
-    return json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
+    content = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    check_backup_size(len(content))
+    return content
+
+
+def check_backup_size(size: int) -> None:
+    if size > MAX_BACKUP_BYTES:
+        raise BackupError(f"备份文件不能超过 {MAX_BACKUP_BYTES // (1024 * 1024)} MiB")
 
 
 def parse_backup(content: bytes) -> dict[str, list[dict[str, Any]]]:
     if not content:
         raise BackupError("备份文件为空")
-    if len(content) > MAX_BACKUP_BYTES:
-        raise BackupError("备份文件不能超过 16 MiB")
+    check_backup_size(len(content))
     try:
         document = json.loads(content.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -86,7 +92,8 @@ def parse_backup(content: bytes) -> dict[str, list[dict[str, Any]]]:
             raise BackupError(f"备份文件中的 {table} 数据无效")
         decoded: list[dict[str, Any]] = []
         for row in raw_rows:
-            # Backups made before host OS icons existed have no os_type field.
+            if table == "ssh_keys" and isinstance(row, dict) and set(row) == set(columns) - {"note"}:
+                row = {**row, "note": ""}
             if table == "servers" and isinstance(row, dict) and set(row) == set(columns) - {"os_type"}:
                 row = {**row, "os_type": "default"}
             # Backups made before the 1M-context toggle existed have no context_1m field.
@@ -97,14 +104,20 @@ def parse_backup(content: bytes) -> dict[str, list[dict[str, Any]]]:
                 row = {column: row[column] for column in columns}
             if not isinstance(row, dict) or set(row) != set(columns):
                 raise BackupError(f"备份文件中的 {table} 字段不匹配")
-            decoded.append({column: _decode(row[column]) for column in columns})
+            item = {column: _decode(row[column]) for column in columns}
+            if table == "agent_chats":
+                item["context"] = clean_chat_context(item["context"])
+            decoded.append(item)
         result[table] = decoded
     result["settings"] = [row for row in result["settings"] if row["key"] != "desktop_auto_unlock"]
     return result
 
 
 def restore_backup(db: Database, content: bytes) -> dict[str, int]:
-    rows = parse_backup(content)
+    return restore_tables(db, parse_backup(content))
+
+
+def restore_tables(db: Database, rows: dict[str, list[dict[str, Any]]]) -> dict[str, int]:
     try:
         db.replace_snapshot(TABLES, rows)
     except Exception as exc:

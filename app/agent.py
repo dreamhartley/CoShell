@@ -842,7 +842,7 @@ class AgentRegistry:
 
     def restore(self, session_id: str, messages: list[dict[str, Any]]) -> None:
         """Replace a conversation's history with previously persisted messages."""
-        restored = [copy.deepcopy(item) for item in messages if isinstance(item, dict)]
+        restored = [copy.deepcopy(item) for item in messages if isinstance(item, dict) and item.get("role") != "system"]
         with self._lock:
             conversation = self._items.setdefault(session_id, AgentConversation())
         with conversation.lock:
@@ -966,7 +966,7 @@ class AgentRegistry:
                 messages.append(assistant_message)
                 if not tool_calls:
                     answer = assistant_message["content"] or "任务已结束。"
-                    conversation.messages = trim_conversation_history(messages, history_budget)
+                    conversation.messages = trim_conversation_history(messages, history_budget)[1:]
                     return {"message": answer, "steps": steps}
                 for call in tool_calls:
                     if cancel_event and cancel_event.is_set():
@@ -1076,9 +1076,10 @@ class AgentRegistry:
                         result = {"error": "不支持的工具"}
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": _tool_result_content(result)})
         # 达到自动执行轮数上限：让模型基于已有结果做一次总结，而不是直接中断任务。
-        messages.append({"role": "system", "content": "工具执行轮次已达到本次任务上限。不要再调用工具；请根据已有执行结果总结当前完成情况、明确尚未完成的步骤，并告诉用户可以在当前入口发送“继续”接着处理。"})
+        summary_prompt = messages[0]["content"] + "\n工具执行轮次已达到本次任务上限。不要再调用工具；请根据已有执行结果总结当前完成情况、明确尚未完成的步骤，并告诉用户可以在当前入口发送“继续”接着处理。"
         try:
-            final_payload = {"model": model, "messages": messages, "temperature": 0.2, **model_request_options(model)}
+            summary_messages = [{"role": "system", "content": summary_prompt}, *messages[1:]]
+            final_payload = {"model": model, "messages": summary_messages, "temperature": 0.2, **model_request_options(model)}
             final_message = _chat_completion_request(
                 base_url, api_key, model, final_payload,
                 stream_response=stream_response, on_event=on_event, cancel_event=cancel_event,
@@ -1087,5 +1088,5 @@ class AgentRegistry:
         except AgentError:
             answer = f"本次任务已达到 {max_rounds} 轮执行上限。已执行的命令和结果显示在上方，请在当前入口发送“继续”接着处理。"
         messages.append({"role": "assistant", "content": answer})
-        conversation.messages = trim_conversation_history(messages, history_budget)
+        conversation.messages = trim_conversation_history(messages, history_budget)[1:]
         return {"message": answer, "steps": steps, "limit_reached": True}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -26,13 +27,13 @@ from fastapi.staticfiles import StaticFiles
 from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request
 from .agent_permissions import AgentApprovalRegistry, classify_dangerous_command
 from .agent_workspace import AgentWorkspace
-from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, restore_backup
+from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, restore_tables
 from .database import Database
 from .device_secrets import DeviceSecretError, protect as protect_device_secret, unprotect as unprotect_device_secret
 from .mcp import MCPError, call_tool as call_mcp_tool, list_tools as list_mcp_tools, search_tools
 from .schemas import AgentApprovalBody, AgentChatBody, AgentChatRestoreBody, AgentChatSaveBody, AgentModelsBody, AgentSessionBody, AgentSettingsBody, ChmodBody, EditorSaveBody, MCPEnabledBody, MCPServerBody, PasswordBody, PathBody, SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, ServerBody, ShortcutBody, TabBody, TerminalAgentBody, TransferBody, TrustBody, UploadInitBody
 from .searxng_backend import SearxNGService
-from .ssh import SFTP_OP_TIMEOUT, SFTP_STREAM_TIMEOUT, TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, clean_remote_path, copy_recursive, create_ssh_key_pair, detect_remote_os, file_info, parse_private_key, remove_recursive, save_ssh_key_pair, sftp_timeout, with_sftp_lock
+from .ssh import SFTP_OP_TIMEOUT, SFTP_STREAM_TIMEOUT, TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, clean_remote_path, copy_recursive, create_ssh_key_pair, detect_remote_os, file_info, parse_private_key, remove_recursive, save_ssh_key_pair, sftp_timeout, with_sftp_lock, write_remote_file
 from .updater import application_info
 from .vault import Vault, VaultError
 
@@ -434,7 +435,10 @@ async def put_setting(key: str, request: Request):
 
 @app.get("/api/backup")
 def download_backup():
-    content = create_backup(db)
+    try:
+        content = create_backup(db)
+    except BackupError as exc:
+        raise HTTPException(413, str(exc)) from exc
     filename = f"light-ssh-terminal-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
     return StreamingResponse(
         iter((content,)),
@@ -448,11 +452,11 @@ async def upload_backup(file: UploadFile = File(...)):
     content = await file.read(MAX_BACKUP_BYTES + 1)
     try:
         # Validate before interrupting anything the user currently has open.
-        parse_backup(content)
+        rows = await asyncio.to_thread(parse_backup, content)
         # Existing sessions and the in-memory vault key refer to the old data.
         sessions.close_all()
         vault.lock()
-        counts = restore_backup(db, content)
+        counts = await asyncio.to_thread(restore_tables, db, rows)
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True, "counts": counts, "vault_unlocked": False}
@@ -938,8 +942,24 @@ def _schedule_agent_chat_title(chat_id: str) -> None:
                      name=f"chat-title-{chat_id[:8]}").start()
 
 
+def chat_owner(session_id: str) -> int:
+    try:
+        session = sessions.get(session_id)
+    except KeyError as exc:
+        raise HTTPException(404, "终端会话不存在，请先连接服务器") from exc
+    if session.server_id is not None:
+        return session.server_id
+    # Saved server IDs are positive. Zero is reserved for unidentifiable legacy chats.
+    identity = json.dumps([session.username, session.host.lower(), session.port], separators=(",", ":"))
+    return -1 - int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") // 2
+
+
 @app.get("/api/agent/chats")
-def list_agent_chats(server_id: int = 0):
+def list_agent_chats(server_id: int = 0, session_id: str | None = None):
+    if session_id:
+        server_id = chat_owner(session_id)
+    elif server_id <= 0:
+        return {"items": []}
     rows = db.fetchall(
         "SELECT id, title, display, created_at, updated_at FROM agent_chats WHERE server_id=? ORDER BY updated_at DESC, created_at DESC",
         (server_id,),
@@ -965,27 +985,26 @@ def save_agent_chat(body: AgentChatSaveBody):
     display_json = json.dumps(body.display, ensure_ascii=False, separators=(",", ":"))
     if len(display_json.encode("utf-8")) > AGENT_CHAT_MAX_DISPLAY_BYTES:
         raise HTTPException(413, "会话内容过大，无法保存到历史记录")
+    owner = chat_owner(body.session_id)
     context_json = json.dumps(agents.messages(body.session_id) or [], ensure_ascii=False, separators=(",", ":"))
-    existing = db.fetchone("SELECT title FROM agent_chats WHERE id=?", (body.chat_id,))
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    db.execute(
+    saved = db.execute(
         "INSERT INTO agent_chats (id, server_id, title, display, context, created_at, updated_at) VALUES (?,?,?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, display=excluded.display, "
-        "context=excluded.context, updated_at=excluded.updated_at",
-        (body.chat_id, body.server_id, (existing["title"] if existing else "") or "",
+        "ON CONFLICT(id) DO UPDATE SET display=excluded.display, "
+        "context=excluded.context, updated_at=excluded.updated_at WHERE agent_chats.server_id=excluded.server_id",
+        (body.chat_id, owner, "",
          display_json, context_json, now, now),
     )
+    if not saved.rowcount:
+        raise HTTPException(409, "会话不属于当前主机")
     _schedule_agent_chat_title(body.chat_id)
     return {"ok": True}
 
 
 @app.post("/api/agent/chats/{chat_id}/restore")
 def restore_agent_chat(chat_id: str, body: AgentChatRestoreBody):
-    try:
-        sessions.get(body.session_id)
-    except KeyError as exc:
-        raise HTTPException(404, "终端会话不存在，请先连接服务器") from exc
-    row = db.fetchone("SELECT title, display, context FROM agent_chats WHERE id=?", (chat_id,))
+    row = db.fetchone("SELECT title, display, context FROM agent_chats WHERE id=? AND server_id=?",
+                      (chat_id, chat_owner(body.session_id)))
     if not row:
         raise HTTPException(404, "历史会话不存在或已被删除")
     agents.restore(body.session_id, _chat_json_entries(row["context"] or "[]"))
@@ -999,8 +1018,13 @@ def restore_agent_chat(chat_id: str, body: AgentChatRestoreBody):
 
 
 @app.delete("/api/agent/chats/{chat_id}")
-def delete_agent_chat(chat_id: str):
-    db.execute("DELETE FROM agent_chats WHERE id=?", (chat_id,))
+def delete_agent_chat(chat_id: str, session_id: str | None = None, server_id: int = 0):
+    owner = chat_owner(session_id) if session_id else server_id
+    if not session_id and owner <= 0:
+        raise HTTPException(400, "请选择服务器或连接终端")
+    deleted = db.execute("DELETE FROM agent_chats WHERE id=? AND server_id=?", (chat_id, owner))
+    if not deleted.rowcount:
+        raise HTTPException(404, "历史会话不存在或已被删除")
     return {"ok": True}
 
 
@@ -1291,21 +1315,11 @@ def sftp_upload(session_id: str = Form(...), path: str = Form(...), overwrite: b
     target = clean_remote_path(posixpath.join(path, safe_name))
     try:
         with sftp_guard(session_id, timeout=SFTP_STREAM_TIMEOUT) as sftp:
-            if not overwrite:
-                try:
-                    sftp.stat(target)
-                    raise HTTPException(409, "目标文件已存在")
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
-            with sftp.open(target, "wb") as remote:
-                while chunk := file.file.read(1024 * 256):
-                    remote.write(chunk)
+            write_remote_file(sftp, target, overwrite, file.file, file.size)
         return {"ok": True, "path": target}
-    except HTTPException:
-        raise
-    except OSError as exc:
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -1534,40 +1548,18 @@ def editor_save(body: EditorSaveBody):
     path = clean_remote_path(body.path)
     if "\x00" in body.content:
         raise HTTPException(400, "文本中不能包含 NUL 字符")
-    temp_path = posixpath.join(posixpath.dirname(path), f".{posixpath.basename(path)}.webssh-{secrets.token_hex(6)}.tmp")
     try:
         with sftp_guard(body.session_id, timeout=SFTP_STREAM_TIMEOUT) as sftp:
             current = sftp.stat(path)
             if body.expected_mtime is not None and int(current.st_mtime) != body.expected_mtime and not body.force:
                 raise HTTPException(409, "远端文件已被其他程序修改，请重新载入或确认覆盖")
             data = body.content.encode("utf-8")
-            with sftp.open(temp_path, "wb") as remote:
-                remote.set_pipelined(True)
-                for offset in range(0, len(data), 256 * 1024):
-                    remote.write(data[offset:offset + 256 * 1024])
-            sftp.chmod(temp_path, current.st_mode & 0o7777)
-            try:
-                sftp.posix_rename(temp_path, path)
-            except (AttributeError, OSError):
-                backup_path = path + f".webssh-backup-{secrets.token_hex(6)}"
-                sftp.rename(path, backup_path)
-                try:
-                    sftp.rename(temp_path, path)
-                except OSError:
-                    sftp.rename(backup_path, path)
-                    raise
-                try: sftp.remove(backup_path)
-                except OSError: pass
+            write_remote_file(sftp, path, True, io.BytesIO(data), len(data))
             saved = sftp.stat(path)
         return {"ok": True, "mtime": int(saved.st_mtime), "size": saved.st_size}
     except HTTPException:
         raise
-    except OSError as exc:
-        try:
-            with sftp_guard(body.session_id) as sftp:
-                sftp.remove(temp_path)
-        except Exception:
-            pass
+    except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -1653,7 +1645,7 @@ async def terminal_socket(ws: WebSocket):
                 except (OSError, EOFError, AttributeError, paramiko.SSHException):
                     os_type = "default"
             db.execute("UPDATE servers SET last_connected_at=CURRENT_TIMESTAMP,os_type=? WHERE id=?", (os_type, server_id))
-        await ws.send_json({"type": "connected", "session_id": session.id})
+        await ws.send_json({"type": "connected", "session_id": session.id, "host_changed": host_identity_changed})
 
         async def send_output():
             while session and not session.channel.closed:
