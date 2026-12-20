@@ -323,6 +323,7 @@ def run_desktop() -> None:
     try:
         width, height = _load_window_size()
         desktop_api = DesktopApi()
+        webview.settings['ALLOW_DOWNLOADS'] = True
         window = webview.create_window(
             "CoShell",
             f"http://127.0.0.1:{port}",

@@ -38,7 +38,10 @@ def test_desktop_launcher_serves_app_and_stops(monkeypatch, tmp_path):
         fake_window.confirm_close = kwargs["confirm_close"]
         return fake_window
 
+    monkeypatch.setitem(webview.settings, 'ALLOW_DOWNLOADS', False)
+
     def start(**kwargs):
+        assert webview.settings['ALLOW_DOWNLOADS'] is True
         with urlopen(captured["url"] + "/api/status", timeout=3) as response:
             assert response.status == 200
             assert b"vault_initialized" in response.read()

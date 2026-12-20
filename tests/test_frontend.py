@@ -928,7 +928,8 @@ def test_sidebar_status_is_local_and_preserves_attachments():
           {kind:'process',metrics:{reported:1200,estimated:0}},
           {kind:'process',metrics:{reported:0,estimated:300}}
         ]};
-        const activeTab=()=>tab;
+        let current=tab;
+        const activeTab=()=>current;
         async function api(path){calls.push(path);return {model:'local-model',window:8000,used:2000}}
         function submit(){ $('#agent-chat-input').value=' /status ';$('#agent-chat-form').onsubmit({preventDefault(){}}) }
     """)
@@ -960,7 +961,21 @@ def test_sidebar_status_is_local_and_preserves_attachments():
     assert ctx.eval("$('#agent-status-detail').textContent.includes('本地估算')")
     ctx.eval("$('#agent-chat-input').onkeydown({key:'Escape',preventDefault(){}})")
     assert ctx.eval("$('#agent-status').hidden && tab.agentStatus===null")
-    ctx.eval("submit();tab.agentChatId='two';tab.agentChat=[]")
+    # A late response belongs to the original tab, even while another is visible.
+    ctx.eval("""
+        submit();
+        current={sessionId:'s2',agentChatId:'other',agentChat:[
+          {kind:'process',metrics:{reported:222,estimated:0}}
+        ]};
+        submit();
+    """)
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("$('#agent-status-tokens').textContent==='222'")
+    assert ctx.eval("tab.agentStatus.sessionId==='s1' && tab.agentFiles[0]==='pending'")
+    ctx.eval("current=tab;renderAgentStatus(tab)")
+    assert ctx.eval("$('#agent-status-tokens').textContent.startsWith('≈ ')")
+    ctx.eval("hideAgentStatus();submit();tab.agentChatId='two';tab.agentChat=[]")
     while ctx.execute_pending_job():
         pass
     assert ctx.eval("tab.agentStatus===null && sessionTokenUsage(tab.agentChat).reported===0")
