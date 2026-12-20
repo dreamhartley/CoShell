@@ -889,38 +889,78 @@ def test_agent_reconnect_restores_before_allowing_input_and_ignores_stale_respon
     assert ctx.eval("!!warning && !tab.agentChatId && !tab.agentChat.length && !tab.agentRestoring")
 
 
-def test_sidebar_task_budget_pause_and_progress():
+def test_agent_composer_buttons_share_icon_style():
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    css = Path("static/app.css").read_text(encoding="utf-8")
+    group = html.split('class="agent-attach-actions"', 1)[1].split("</div>", 1)[0]
+    for name in ("agent-attach-file", "agent-attach-terminal"):
+        button = group.split(f'id="{name}"', 1)[1].split("</button>", 1)[0]
+        assert 'aria-label=' in button and '<svg viewBox="0 0 24 24"' in button
+    assert ".agent-attach-actions svg{" in css and "stroke-linecap:round" in css
+    assert '.agent-attach-actions button[aria-pressed="true"]' in css
+
+
+def test_sidebar_keeps_stop_and_elapsed_time_without_pause_or_budget():
     source = Path("static/app.js").read_text(encoding="utf-8")
     html = Path("static/index.html").read_text(encoding="utf-8")
-    for name in ("agent-budget", "agent-budget-form", "agent-budget-dialog", "agent-pause"):
-        assert f'id="{name}"' in html
+    assert "agent-pause" not in html + source and "/api/agent/task/control" not in source
+    assert "agent-budget" not in html + source and "nextBudget" not in source
+    assert "tab.agentAbortController?.abort()" in source
+    ctx = quickjs.Context()
+    ctx.eval(source[source.index("function agentProcessLabel"):source.index("function startAgentProcess")])
+    assert ctx.eval("agentProcessLabel({status:'done',startedAt:1000,completedAt:8000,metrics:{reported:900}})") == "已处理 7s"
+
+
+def test_sidebar_status_is_local_and_preserves_attachments():
+    source = Path("static/app.js").read_text(encoding="utf-8")
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    assert "附件将发给当前模型，仅本次任务可用" not in html
+    assert html.index('id="agent-status"') < html.index('id="agent-chat-input"')
     ctx = quickjs.Context()
     ctx.eval("""
-        const tab={id:'tab',sessionId:'session',agentProcess:{id:'task-123'}};
-        const controls={},activeTab=()=>tab,renderAgentChat=()=>{};
-        const $=id=>controls[id]??(controls[id]={dataset:{},elements:{rounds:{},minutes:{},tokens:{}},
-          showModal(){},close(){}});
-        let body;
-        async function api(path,opts){body=JSON.parse(opts.body)}
+        const controls={},calls=[];
+        function element(){return {style:{},parentElement:{},classList:{toggle(){}},children:[],
+            focus(){},setSelectionRange(){},setAttribute(k,v){this[k]=v},removeAttribute(k){delete this[k]},
+            scrollIntoView(){},append(...nodes){this.children.push(...nodes)},replaceChildren(){this.children=[]}}}
+        const document={createElement:element},$=id=>controls[id]??(controls[id]=element());
+        const tab={sessionId:'s1',agentFiles:['pending'],agentChatId:'one',agentChat:[
+          {kind:'message',text:'hello'},
+          {kind:'process',metrics:{reported:1200,estimated:0}},
+          {kind:'process',metrics:{reported:0,estimated:300}}
+        ]};
+        const activeTab=()=>tab;
+        async function api(path){calls.push(path);return {model:'local-model',window:8000,used:2000}}
+        function submit(){ $('#agent-chat-input').value=' /status ';$('#agent-chat-form').onsubmit({preventDefault(){}}) }
     """)
-    ctx.eval(source[source.index("function agentProcessLabel"):source.index("function startAgentProcess")])
-    ctx.eval(source[source.index("const budgetDialog="):source.index("async function runAgentChat(")])
+    ctx.eval(source[source.index("function sessionTokenUsage("):source.index("function showAgentComposerMenu(")])
     ctx.eval("""
-        $('#agent-budget').onclick();
-        const f=budgetForm.elements;
-        f.rounds.value='4';f.minutes.value='2';f.tokens.value='32000';
-        budgetForm.onsubmit({preventDefault(){}});
-        tab.agentBusy=true;
-        $('#agent-pause').onclick();
+        function type(value){commandInput.value=value;commandInput.oninput()}
+        function key(key){commandInput.onkeydown({key,preventDefault(){}})}
+        type('/');
     """)
+    assert ctx.eval("!commandMenu.hidden && commandMenu.children.length===1")
+    assert ctx.eval("commandMenu.children[0].children[0].textContent==='/status'")
+    ctx.eval("commandMenu.children[0].onclick()")
+    assert ctx.eval("commandMenu.hidden && commandInput.value==='/status' && !calls.length")
+    ctx.eval("type('/st');key('Tab')")
+    assert ctx.eval("commandMenu.hidden && commandInput.value==='/status' && !calls.length")
+    ctx.eval("type('/');key('Escape')")
+    assert ctx.eval("commandMenu.hidden && commandInput.value==='/'")
+    ctx.eval("type('/var/log')")
+    assert ctx.eval("commandMenu.hidden")
+    ctx.eval("AGENT_SLASH_COMMANDS.push({name:'/other',description:'other'});type('/');key('ArrowDown');key('Enter')")
+    assert ctx.eval("commandInput.value==='/other' && commandMenu.hidden && !calls.length")
+    ctx.eval("submit()")
     while ctx.execute_pending_job():
         pass
-    assert ctx.eval("tab.nextBudget.max_seconds===120 && tab.nextBudget.max_rounds===4 && tab.nextBudget.max_tokens===32000")
-    assert ctx.eval("body.task_id==='task-123' && body.session_id==='session' && body.pause && tab.pauseRequested")
-    ctx.eval("$('#agent-pause').onclick()")
+    assert ctx.eval("calls.length===1 && calls[0]==='/api/agent/status?session_id=s1'")
+    assert ctx.eval("tab.agentFiles.length===1 && tab.agentChat.length===3 && !$('#agent-status').hidden")
+    assert ctx.eval("sessionTokenUsage(tab.agentChat).reported===1200 && sessionTokenUsage(tab.agentChat).estimated===300")
+    assert ctx.eval("$('#agent-status-fill').style.width==='25%' && $('#agent-status-context').textContent.includes('75%')")
+    assert ctx.eval("$('#agent-status-detail').textContent.includes('本地估算')")
+    ctx.eval("$('#agent-chat-input').onkeydown({key:'Escape',preventDefault(){}})")
+    assert ctx.eval("$('#agent-status').hidden && tab.agentStatus===null")
+    ctx.eval("submit();tab.agentChatId='two';tab.agentChat=[]")
     while ctx.execute_pending_job():
         pass
-    assert ctx.eval("!body.pause && !tab.pauseRequested")
-    label = ctx.eval("""agentProcessLabel({status:'running',startedAt:Date.now(),
-      metrics:{paused:true,reported:800,estimated:50,completed:2,requests:3,rounds:2}})""")
-    assert "已暂停" in label and "800 Token" in label and "估算 50 Token" in label and "3 次请求" in label
+    assert ctx.eval("tab.agentStatus===null && sessionTokenUsage(tab.agentChat).reported===0")

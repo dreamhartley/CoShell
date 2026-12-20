@@ -4,6 +4,8 @@ paramiko==3.5.1
 cryptography==45.0.5
 argon2-cffi==25.1.0
 python-multipart==0.0.20
+pillow==11.3.0
+pypdf==6.21.4
 pywebview==6.1
 # Bundled SearXNG 62a1ab7 runtime dependencies (AGPL sidecar)
 certifi==2026.6.17

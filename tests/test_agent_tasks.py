@@ -1,6 +1,5 @@
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -23,78 +22,54 @@ def run(registry, task, execute, **options):
     return registry.chat("s", "check", "https://example.test", "", "model", execute, task=task, **options)
 
 
-def test_pause_between_tools_keeps_position(monkeypatch):
+def test_sequential_tools_and_usage(monkeypatch):
     events, executed = [], []
-    paused = threading.Event()
-    def emit(event):
-        events.append(event)
-        if event["paused"]:
-            paused.set()
-    task = AgentTask(emit, threading.Event(), lambda: None)
-    registry = TaskRegistry()
-    assert registry.start("s", "task", task)
-    assert not registry.start("s", "other", task)
-    assert not registry.control("s", "stale", True)
-    assert not registry.control("other", "task", True)
+    task = AgentTask(events.append, threading.Event(), lambda: None)
     replies = iter([calls("first", "second"), {"content": "done"}])
     monkeypatch.setattr(agent, "openai_request", lambda *a, **kw: {
         "choices": [{"message": next(replies)}], "usage": {"total_tokens": 135}})
 
     def execute(cmd, timeout):
         executed.append(cmd)
-        if cmd == "first":
-            registry.control("s", "task", True)
         return {"exit_code": 0}
 
-    with ThreadPoolExecutor(1) as pool:
-        result = pool.submit(run, agent.AgentRegistry(), task, execute)
-        try:
-            assert paused.wait(3)
-            assert executed == ["first"]
-        finally:
-            registry.control("s", "task", False)
-        assert result.result(timeout=3)["message"] == "done"
+    assert run(agent.AgentRegistry(), task, execute)["message"] == "done"
     assert executed == ["first", "second"]
     assert events[-1]["reported"] == 270 and events[-1]["estimated"] == 0
     assert events[-1]["completed"] == events[-1]["requests"] == 2
-    registry.finish("s", task)
-    assert not registry.control("s", "task", False)
+    assert all("paused" not in event for event in events)
 
 
-def test_disconnect_exits_pause_and_validates_session():
+def test_only_one_task_per_session_and_disconnect_cancels():
     tasks = TaskRegistry()
     task = AgentTask(lambda _: None, threading.Event(), lambda: None)
-    tasks.start("s", "task", task)
-    tasks.control("s", "task", True)
+    other = AgentTask(lambda _: None, threading.Event(), lambda: None)
+    assert tasks.start("s", task)
+    assert not tasks.start("s", other)
+    tasks.finish("s", other)
+    assert not tasks.start("s", other)
     tasks.disconnect("s")
     with pytest.raises(TaskStopped, match="停止"):
         task.boundary()
 
 
-@pytest.mark.parametrize("limit", ["tokens", "seconds", "rounds", "estimate"])
-def test_budget_stops_without_extra_request(monkeypatch, limit):
+def test_sidebar_has_no_custom_budget_and_keeps_internal_round_guard(monkeypatch):
+    assert "/api/agent/task/control" not in {route.path for route in main.app.routes}
+    assert {"task_id", "max_seconds", "max_tokens", "max_rounds"}.isdisjoint(main.AgentChatBody.model_fields)
     task = AgentTask(lambda _: None, threading.Event(), lambda: None)
     registry = agent.AgentRegistry()
     executed = []
     def request(*a, **kw):
         return {"choices": [{"message": calls("once")}], "usage": {"total_tokens": 100000}}
     monkeypatch.setattr(agent, "openai_request", request)
-    if limit == "tokens":
-        task.tokens = 100000
-    elif limit == "seconds":
-        task.seconds = 2
-        task.started -= 10
-    elif limit == "estimate":
-        task.tokens = 1
+
     def execute(cmd, timeout):
         executed.append(cmd)
         return {"exit_code": 0}
     with pytest.raises(TaskStopped, match="上限"):
         run(registry, task, execute, max_rounds=1)
-    assert task.requests == int(limit in ("tokens", "rounds"))
-    assert executed == (["once"] if limit == "rounds" else [])
-    if limit == "tokens":
-        assert registry.messages("s")[-2]["content"] == "未执行"
+    assert task.requests == 1 and task.reported == 100000
+    assert executed == ["once"]
 
 
 def test_stream_unsupported_gateway(monkeypatch):
@@ -164,7 +139,7 @@ def test_stream_checkpoint_reconnect_does_not_replay(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "execute_agent_command", command)
     client = TestClient(main.app)
     response = client.post("/api/agent/chat/stream", json={
-        "session_id": "old", "chat_id": "chat-1234", "task_id": "task-1234", "message": "inspect"})
+        "session_id": "old", "chat_id": "chat-1234", "message": "inspect"})
     events = [json.loads(line) for line in response.text.splitlines()]
     assert any(e.get("reported") == 700 for e in events)
     assert events[-2]["type"] == "cancelled"
@@ -245,3 +220,28 @@ def test_cancelled_request_never_retries(monkeypatch):
     with pytest.raises(agent.AgentCancelled):
         run(agent.AgentRegistry(), task, None)
     assert task.requests == 1
+
+
+def test_context_status_uses_local_model_and_retained_history(monkeypatch):
+    config = {"model": "my-model", "api_url": "https://example.test", "api_key_enc": b"private"}
+    registry = agent.AgentRegistry()
+    monkeypatch.setattr(main, "agents", registry)
+    monkeypatch.setattr(main.sessions, "get", lambda _: object())
+    monkeypatch.setattr(main, "agent_setting_row", lambda: config)
+    monkeypatch.setattr(main, "enabled_mcp_tools", lambda: [])
+    monkeypatch.setattr(main.agent_workspace, "agent_instructions", lambda _: "private workspace text")
+    monkeypatch.setattr(agent, "_context_window_cache", {})
+    monkeypatch.setattr(agent, "openai_request", lambda *a, **kw: pytest.fail("unexpected model request"))
+    client = TestClient(main.app)
+    baseline = client.get("/api/agent/status?session_id=s1").json()
+    assert baseline["provisional"] and baseline["used"] > 0
+    agent._context_window_cache[("https://example.test", "my-model")] = 65536
+    message = {"role": "user", "content": "private user text"}
+    registry.restore("s1", [message])
+    current = client.get("/api/agent/status?session_id=s1").json()
+    assert current["window"] == 65536 and not current["provisional"]
+    assert current["used"] == baseline["used"] + agent._message_tokens(message)
+    assert "private" not in str(current) and registry.messages("s1") == [message]
+    config["context_1m"] = True
+    other = client.get("/api/agent/status?session_id=s2").json()
+    assert other["window"] == agent.FORCED_CONTEXT_WINDOW and other["used"] == baseline["used"]

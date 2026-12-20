@@ -24,7 +24,8 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, Web
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request
+from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request, sidebar_context_status
+from .agent_attachments import Attachments, prepare_attachments
 from .agent_permissions import AgentApprovalRegistry, classify_dangerous_command
 from .agent_tasks import AgentTask, TaskRegistry, TaskStopped
 from .agent_workspace import AgentWorkspace
@@ -32,7 +33,7 @@ from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, 
 from .database import Database
 from .device_secrets import DeviceSecretError, protect as protect_device_secret, unprotect as unprotect_device_secret
 from .mcp import MCPError, call_tool as call_mcp_tool, list_tools as list_mcp_tools, search_tools
-from .schemas import AgentTaskControl, AgentApprovalBody, AgentChatBody, AgentChatRestoreBody, AgentChatSaveBody, AgentModelsBody, AgentSessionBody, AgentSettingsBody, ChmodBody, EditorSaveBody, MCPEnabledBody, MCPServerBody, PasswordBody, PathBody, SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, ServerBody, ShortcutBody, TabBody, TerminalAgentBody, TransferBody, TrustBody, UploadInitBody
+from .schemas import AgentApprovalBody, AgentChatBody, AgentChatRestoreBody, AgentChatSaveBody, AgentModelsBody, AgentSessionBody, AgentSettingsBody, ChmodBody, EditorSaveBody, MCPEnabledBody, MCPServerBody, PasswordBody, PathBody, SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, ServerBody, ShortcutBody, TabBody, TerminalAgentBody, TransferBody, TrustBody, UploadInitBody
 from .searxng_backend import SearxNGService
 from .ssh import SFTP_OP_TIMEOUT, SFTP_STREAM_TIMEOUT, TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, clean_remote_path, copy_recursive, create_ssh_key_pair, detect_remote_os, file_info, parse_private_key, remove_recursive, save_ssh_key_pair, sftp_timeout, with_sftp_lock, write_remote_file
 from .updater import application_info
@@ -769,16 +770,43 @@ async def agent_chat(body: AgentChatBody):
         raise HTTPException(400, str(exc)) from exc
 
 
-@app.post("/api/agent/task/control")
-def control_agent_task(body: AgentTaskControl):
-    if not sidebar_tasks.control(body.session_id, body.task_id, body.pause):
-        raise HTTPException(409, "任务已结束或连接已更换")
-    return {"ok": True}
+@app.get("/api/agent/status")
+def agent_status(session_id: str):
+    try:
+        sessions.get(session_id)
+        instructions = agent_workspace.agent_instructions(session_id)
+    except KeyError as exc:
+        raise HTTPException(404, "请先连接终端") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, "无法读取主机工作区说明") from exc
+    return sidebar_context_status(
+        agent_setting_row() or {}, agents.messages(session_id) or [], enabled_mcp_tools(), instructions
+    )
 
 
 @app.post("/api/agent/chat/stream")
 async def agent_chat_stream(body: AgentChatBody):
+    return await sidebar_stream(body)
+
+
+@app.post("/api/agent/chat/stream/attachments")
+async def sidebar_upload(payload: str = Form(...), files: list[UploadFile] = File(...)):
+    try:
+        body = AgentChatBody.model_validate_json(payload)
+    except ValueError as exc:
+        raise HTTPException(422, "消息或任务参数无效") from exc
+    try:
+        attachments = await asyncio.to_thread(prepare_attachments, files)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return await sidebar_stream(body, attachments)
+
+
+async def sidebar_stream(body: AgentChatBody, attachments: Attachments | None = None):
     """Stream the persistent sidebar conversation without writing into the terminal."""
+    display_text = body.message
+    if attachments:
+        display_text += "\n\n附件：" + "、".join(attachments.names)
     try:
         session = sessions.get(body.session_id)
         owner = chat_owner(body.session_id)
@@ -820,14 +848,14 @@ async def agent_chat_stream(body: AgentChatBody):
             if previous is None:
                 row = db.fetchone("SELECT display FROM agent_chats WHERE id=? AND server_id=?", (body.chat_id, owner))
                 previous = _chat_json_entries(row["display"]) if row else []
-                previous.append({"kind": "message", "role": "user", "text": body.message})
+                previous.append({"kind": "message", "role": "user", "text": display_text})
             display = [*previous, {"kind": "message", "role": "assistant", "text": note}]
             try:
                 store_agent_chat(body.chat_id, owner, display, messages)
             except HTTPException as exc:
                 raise TaskStopped(str(exc.detail)) from exc
 
-        run = AgentTask(emit, cancel_event, validate, seconds=body.max_seconds, tokens=body.max_tokens,
+        run = AgentTask(emit, cancel_event, validate,
                         save=save_checkpoint if body.chat_id else None)
 
         def execute(command: str, timeout: int) -> dict[str, Any]:
@@ -839,7 +867,7 @@ async def agent_chat_stream(body: AgentChatBody):
 
         def work() -> None:
             try:
-                if not sidebar_tasks.start(body.session_id, body.task_id, run):
+                if not sidebar_tasks.start(body.session_id, run):
                     raise TaskStopped("当前连接已有运行中的任务")
                 run.progress()
                 run.boundary()
@@ -852,7 +880,7 @@ async def agent_chat_stream(body: AgentChatBody):
                     workspace_instructions=agent_workspace.agent_instructions(body.session_id),
                     command_approver=agent_command_approver(body.session_id, body.permission_mode, emit, cancel_event),
                     on_event=emit, stream_response=True, cancel_event=cancel_event,
-                    context_window=window, max_rounds=body.max_rounds, task=run,
+                    context_window=window, task=run, attachments=attachments,
                 )
                 emit({"type": "answer", "message": result["message"], "limit_reached": bool(result.get("limit_reached"))})
             except TaskStopped as exc:
@@ -860,7 +888,10 @@ async def agent_chat_stream(body: AgentChatBody):
             except AgentCancelled:
                 emit({"type": "cancelled", "message": "任务已停止"})
             except (AgentError, VaultError, KeyError, ValueError, OSError) as exc:
-                emit({"type": "error", "message": str(exc)})
+                message = str(exc)
+                if attachments and attachments.images and isinstance(exc, AgentError) and exc.status_code in (400, 415, 422):
+                    message = "图片请求被拒绝，请确认当前模型和接口支持视觉输入。" + message[:300]
+                emit({"type": "error", "message": message})
             finally:
                 sidebar_tasks.finish(body.session_id, run)
                 emit({"type": "done"})

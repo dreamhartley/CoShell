@@ -121,18 +121,8 @@ class AgentModelsBody(BaseModel):
     api_key: str | None = Field(default=None, max_length=4000)
 
 
-class AgentTaskControl(BaseModel):
-    session_id: str
-    task_id: str = Field(min_length=8, max_length=64)
-    pause: bool
-
-
 class AgentChatBody(BaseModel):
-    task_id: str | None = Field(default=None, min_length=8, max_length=64)
     chat_id: str | None = Field(default=None, min_length=8, max_length=64)
-    max_rounds: int = Field(default=500, ge=1, le=500)
-    max_seconds: int = Field(default=0, ge=0, le=86400)
-    max_tokens: int = Field(default=0, ge=0, le=100_000_000)
     session_id: str
     message: str = Field(min_length=1, max_length=20000)
     terminal_context: str | None = Field(default=None, max_length=30000)

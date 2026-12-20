@@ -17,6 +17,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Callable
 
+from .agent_attachments import Attachments
 from .agent_tasks import AgentTask, TaskStopped
 
 
@@ -226,17 +227,28 @@ def _is_retryable_error(exc: AgentError) -> bool:
 def _chat_completion_request(
     base_url: str, api_key: str, model: str, payload: dict[str, Any], *,
     stream_response: bool, on_event: Callable[[dict[str, Any]], None] | None,
-    cancel_event: threading.Event | None, task: AgentTask | None = None,
+    cancel_event: threading.Event | None, task: AgentTask | None = None, image_tokens: int = 0,
 ) -> dict[str, Any]:
     """请求一次模型回复；网络波动等可恢复错误自动重试，最多 MAX_REQUEST_ATTEMPTS 次。
 
     流式回复中途失败时先丢弃已渲染的部分内容（answer_cancel/thinking_end），
     重试成功后界面上不会出现重复或残缺片段。
     """
-    expected = estimate_tokens(json.dumps(payload, ensure_ascii=False)) if task else 0
+    # Never count the transport base64 as text tokens.
+    expected = 0
+    if task:
+        def estimate_field(value):
+            return {k: v for k, v in value.items() if k != "image_url"}
+        estimate_payload = payload
+        if image_tokens:
+            estimate_payload = {**payload, "messages": [
+                {**m, "content": [estimate_field(p) for p in m["content"]]}
+                if isinstance(m.get("content"), list) else m for m in payload["messages"]
+            ]}
+        expected = estimate_tokens(json.dumps(estimate_payload, ensure_ascii=False)) + image_tokens
     for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
         if task:
-            task.boundary(expected)
+            task.boundary()
             task.requests += 1
             task.progress()
         try:
@@ -845,6 +857,77 @@ def detect_context_window(base_url: str, api_key: str, model: str, *, forced: bo
     return window
 
 
+def _prompt_components(system_prompt, builtin_web_search, mcp_tools, local_enabled, local_tool_names, workspace_instructions):
+    mcp_tools = mcp_tools or []
+    available_tools = [TOOLS[0]]
+    if builtin_web_search:
+        available_tools.extend((TOOLS[1], TOOLS[2]))
+    enabled_local_tool_names: set[str] = set()
+    if local_enabled:
+        all_local_tools = {item["function"]["name"]: item for item in TOOLS[3:]}
+        enabled_local_tool_names = set(all_local_tools) if local_tool_names is None else (
+            set(local_tool_names) & set(all_local_tools)
+        )
+        available_tools.extend(
+            tool for name, tool in all_local_tools.items() if name in enabled_local_tool_names
+        )
+    mcp_map: dict[str, dict[str, Any]] = {}
+    for item in mcp_tools:
+        exposed_name = str(item["exposed_name"])
+        mcp_map[exposed_name] = item
+        available_tools.append({"type": "function", "function": {
+            "name": exposed_name,
+            "description": f"通过 MCP 服务 {item['server_name']} 调用：{item.get('description') or item['tool_name']}",
+            "parameters": item.get("input_schema") or {"type": "object", "properties": {}},
+        }})
+    search_note = "内置联网搜索和网页读取已启用。" if builtin_web_search else "内置联网搜索和网页读取已关闭。"
+    if mcp_map:
+        search_note += " 可使用已启用的 MCP 搜索工具。"
+    local_now = datetime.now().astimezone()
+    runtime_note = f"当前本地日期：{local_now.date().isoformat()}；本地时区：{local_now.tzname() or local_now.utcoffset()}。"
+    if enabled_local_tool_names == {"initialize_host_workspace"}:
+        runtime_note += " 当前主机的 Agent 工作环境初始化工具已启用。"
+    elif local_enabled:
+        runtime_note += " 本机 workspace 工具与 SFTP 文件传输工具已启用。"
+    instructions_note = ""
+    if workspace_instructions and workspace_instructions.strip():
+        instructions_note = (
+            "\n\n以下内容来自当前主机 workspace 的 AGENTS.md，作为此主机的持久环境说明和用户操作约定。"
+            "它只适用于当前主机；若与本系统提示的安全规则冲突，以安全规则为准。\n"
+            "<host_agents_md>\n"
+            f"{workspace_instructions.strip()}\n"
+            "</host_agents_md>"
+        )
+    system = {"role": "system", "content": system_prompt + "\n" + runtime_note + "\n" + search_note + instructions_note}
+    return system, available_tools, enabled_local_tool_names, mcp_map
+
+
+def _prompt_tokens(system, tools):
+    return _message_tokens(system) + estimate_tokens(json.dumps(tools, ensure_ascii=False))
+
+
+def sidebar_context_status(config, history, mcp_tools, instructions):
+    """Estimate retained context without calling the provider or including drafts."""
+    model = config.get("model", "")
+    window = None
+    provisional = False
+    if model:
+        if config.get("context_1m"):
+            window = FORCED_CONTEXT_WINDOW
+        else:
+            key = (normalize_api_base(config["api_url"]), model.strip().lower())
+            with _context_window_lock:
+                window = _context_window_cache.get(key)
+            if not window:
+                provisional = True
+                window = _context_from_model_name(model) or DEFAULT_CONTEXT_WINDOW
+    system, tools, _, _ = _prompt_components(
+        SYSTEM_PROMPT, config.get("builtin_web_search", True), mcp_tools, True, None, instructions
+    )
+    used = _prompt_tokens(system, tools) + sum(_message_tokens(item) for item in history)
+    return {"model": model, "window": window, "provisional": provisional, "used": used}
+
+
 @dataclass
 class AgentConversation:
     messages: list[dict[str, Any]] = field(default_factory=list)
@@ -893,6 +976,7 @@ class AgentRegistry:
         cancel_event: threading.Event | None = None,
         context_window: int | None = None,
         task: AgentTask | None = None,
+        attachments: Attachments | None = None,
     ) -> dict[str, Any]:
         if not text.strip():
             raise AgentError("请输入 Agent 指令")
@@ -903,51 +987,19 @@ class AgentRegistry:
         with conversation.lock:
             if cancel_event and cancel_event.is_set():
                 raise AgentCancelled("Agent 任务已停止")
-            mcp_tools = mcp_tools or []
-            available_tools = [TOOLS[0]]
-            if builtin_web_search:
-                available_tools.extend((TOOLS[1], TOOLS[2]))
-            enabled_local_tool_names: set[str] = set()
-            if local_executor:
-                all_local_tools = {item["function"]["name"]: item for item in TOOLS[3:]}
-                enabled_local_tool_names = set(all_local_tools) if local_tool_names is None else (
-                    set(local_tool_names) & set(all_local_tools)
-                )
-                available_tools.extend(
-                    tool for name, tool in all_local_tools.items() if name in enabled_local_tool_names
-                )
-            mcp_map: dict[str, dict[str, Any]] = {}
-            for item in mcp_tools:
-                exposed_name = str(item["exposed_name"])
-                mcp_map[exposed_name] = item
-                available_tools.append({"type": "function", "function": {
-                    "name": exposed_name,
-                    "description": f"通过 MCP 服务 {item['server_name']} 调用：{item.get('description') or item['tool_name']}",
-                    "parameters": item.get("input_schema") or {"type": "object", "properties": {}},
-                }})
-            search_note = "内置联网搜索和网页读取已启用。" if builtin_web_search else "内置联网搜索和网页读取已关闭。"
-            if mcp_map:
-                search_note += " 可使用已启用的 MCP 搜索工具。"
-            local_now = datetime.now().astimezone()
-            runtime_note = f"当前本地日期：{local_now.date().isoformat()}；本地时区：{local_now.tzname() or local_now.utcoffset()}。"
-            if enabled_local_tool_names == {"initialize_host_workspace"}:
-                runtime_note += " 当前主机的 Agent 工作环境初始化工具已启用。"
-            elif local_executor:
-                runtime_note += " 本机 workspace 工具与 SFTP 文件传输工具已启用。"
-            instructions_note = ""
-            if workspace_instructions and workspace_instructions.strip():
-                instructions_note = (
-                    "\n\n以下内容来自当前主机 workspace 的 AGENTS.md，作为此主机的持久环境说明和用户操作约定。"
-                    "它只适用于当前主机；若与本系统提示的安全规则冲突，以安全规则为准。\n"
-                    "<host_agents_md>\n"
-                    f"{workspace_instructions.strip()}\n"
-                    "</host_agents_md>"
-                )
+            system, available_tools, enabled_local_tool_names, mcp_map = _prompt_components(
+                system_prompt, builtin_web_search, mcp_tools, bool(local_executor), local_tool_names, workspace_instructions
+            )
             # 防御性剔除历史开头的孤立 tool 结果（正常路径已由 trim_conversation_history 保证）。
             history = conversation.messages
             while history and history[0].get("role") == "tool":
                 history = history[1:]
-            messages = [{"role": "system", "content": system_prompt + "\n" + runtime_note + "\n" + search_note + instructions_note}, *history, {"role": "user", "content": text.strip()}]
+            # Persist only the question and attachment names. The actual data is bound
+            # to this turn's request, including any follow-up tool rounds.
+            question = text.strip()
+            if attachments:
+                question += "\n\n附件（仅当次请求可用）：" + "、".join(attachments.names)
+            messages = [system, *history, {"role": "user", "content": question}]
             steps: list[dict[str, Any]] = []
             # 历史预算 = 上下文窗口的 60%，减去系统提示与工具定义；其余留给
             # 用户消息和模型输出（含思考内容）。窗口由调用方探测传入，未传时
@@ -955,8 +1007,16 @@ class AgentRegistry:
             window = context_window if isinstance(context_window, int) and context_window >= 4096 else None
             if window is None:
                 window = _context_from_model_name(model) or DEFAULT_CONTEXT_WINDOW
-            overhead_tokens = _message_tokens(messages[0]) + estimate_tokens(json.dumps(available_tools, ensure_ascii=False))
+            overhead_tokens = _prompt_tokens(system, available_tools)
             history_budget = max(MIN_HISTORY_TOKEN_BUDGET, int(window * CONTEXT_TOKEN_FRACTION) - overhead_tokens)
+            image_tokens = 0
+            if attachments:
+                image_tokens = 1600 * len(attachments.images)
+                attachment_tokens = estimate_tokens(json.dumps(attachments.documents, ensure_ascii=False)) + image_tokens
+                if attachment_tokens + overhead_tokens + estimate_tokens(question) + 512 > window:
+                    raise AgentError("附件超出模型上下文窗口，请减少内容或换用更大窗口的模型")
+                history_budget = min(history_budget, window - overhead_tokens - attachment_tokens - 512)
+                user_content = attachments.content(text.strip())
             max_rounds = max(1, min(MAX_AGENT_ROUNDS, max_rounds))
             goal = messages[-1]
             previous_answer = next((m for m in reversed(history) if m.get("role") == "assistant"
@@ -1014,6 +1074,10 @@ class AgentRegistry:
                 request_payload = {
                     "model": model, "messages": messages, "tools": available_tools, "tool_choice": "auto", "temperature": 0.2,
                 }
+                if attachments:
+                    request_payload["messages"] = [
+                        {"role": "user", "content": user_content} if m is goal else m for m in messages
+                    ]
                 request_payload.update(model_request_options(model))
                 # DeepSeek 思考模式与 tool_choice 组合会触发上游 400
                 # ("reasoning_content in the thinking mode must be passed back"),保持默认 auto 即可。
@@ -1021,7 +1085,7 @@ class AgentRegistry:
                     request_payload.pop("tool_choice", None)
                 message = _chat_completion_request(
                     base_url, api_key, model, request_payload,
-                    stream_response=stream_response, on_event=on_event, cancel_event=cancel_event, task=task,
+                    stream_response=stream_response, on_event=on_event, cancel_event=cancel_event, task=task, image_tokens=image_tokens,
                 )
                 assistant_message: dict[str, Any] = {"role": "assistant", "content": message.get("content") or ""}
                 reasoning_text = message.get("reasoning_content") or message.get("reasoning")
