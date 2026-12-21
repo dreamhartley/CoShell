@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -23,16 +24,19 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, Web
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request
+from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request, sidebar_context_status
+from .agent_attachments import Attachments, prepare_attachments
+from .agent_plan import latest_plan
 from .agent_permissions import AgentApprovalRegistry, classify_dangerous_command
+from .agent_tasks import AgentTask, TaskRegistry, TaskStopped
 from .agent_workspace import AgentWorkspace
-from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, restore_backup
+from .backup import BackupError, MAX_BACKUP_BYTES, create_backup, parse_backup, restore_tables
 from .database import Database
 from .device_secrets import DeviceSecretError, protect as protect_device_secret, unprotect as unprotect_device_secret
 from .mcp import MCPError, call_tool as call_mcp_tool, list_tools as list_mcp_tools, search_tools
 from .schemas import AgentApprovalBody, AgentChatBody, AgentChatRestoreBody, AgentChatSaveBody, AgentModelsBody, AgentSessionBody, AgentSettingsBody, ChmodBody, EditorSaveBody, MCPEnabledBody, MCPServerBody, PasswordBody, PathBody, SSHKeyBody, SSHKeyGenerateBody, SSHKeyUpdateBody, ServerBody, ShortcutBody, TabBody, TerminalAgentBody, TransferBody, TrustBody, UploadInitBody
 from .searxng_backend import SearxNGService
-from .ssh import SFTP_OP_TIMEOUT, SFTP_STREAM_TIMEOUT, TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, clean_remote_path, copy_recursive, create_ssh_key_pair, detect_remote_os, file_info, parse_private_key, remove_recursive, save_ssh_key_pair, sftp_timeout, with_sftp_lock
+from .ssh import SFTP_OP_TIMEOUT, SFTP_STREAM_TIMEOUT, TRANSFER_PREFETCH_REQUESTS, DownloadRegistry, HostKeyRequired, SSHSession, SessionRegistry, UploadRegistry, clean_remote_path, copy_recursive, create_ssh_key_pair, detect_remote_os, file_info, parse_private_key, remove_recursive, save_ssh_key_pair, sftp_timeout, with_sftp_lock, write_remote_file
 from .updater import application_info
 from .vault import Vault, VaultError
 
@@ -47,6 +51,7 @@ sessions = SessionRegistry(db)
 uploads = UploadRegistry()
 downloads = DownloadRegistry()
 agents = AgentRegistry()
+sidebar_tasks = TaskRegistry()
 terminal_agents = AgentRegistry()
 agent_approvals = AgentApprovalRegistry()
 agent_workspace = AgentWorkspace(DATA / "workspace", sessions.get)
@@ -196,15 +201,19 @@ def create_server(body: ServerBody):
 
 
 @app.put("/api/servers/{server_id}")
-def update_server(server_id: int, body: ServerBody):
+def update_server(server_id: int, body: ServerBody, reuse_context: bool = False):
     old = db.fetchone("SELECT * FROM servers WHERE id=?", (server_id,))
     if not old:
         raise HTTPException(404, "服务器不存在")
-    connection_info_changed = (
-        old["host"].strip() != body.host.strip()
+    identity_changed = (
+        old["host"].strip().lower() != body.host.strip().lower()
         or int(old["port"]) != body.port
         or old["username"].strip() != body.username.strip()
-        or old["auth_type"] != body.auth_type
+    )
+    if identity_changed and not reuse_context:
+        raise HTTPException(409, "连接目标已变化，请另存为新主机或确认沿用原主机的凭据、会话和工作区")
+    connection_info_changed = (
+        identity_changed or old["auth_type"] != body.auth_type
         or old.get("ssh_key_id") != body.ssh_key_id
         or body.password is not None
         or body.private_key is not None
@@ -434,7 +443,10 @@ async def put_setting(key: str, request: Request):
 
 @app.get("/api/backup")
 def download_backup():
-    content = create_backup(db)
+    try:
+        content = create_backup(db)
+    except BackupError as exc:
+        raise HTTPException(413, str(exc)) from exc
     filename = f"light-ssh-terminal-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
     return StreamingResponse(
         iter((content,)),
@@ -448,11 +460,11 @@ async def upload_backup(file: UploadFile = File(...)):
     content = await file.read(MAX_BACKUP_BYTES + 1)
     try:
         # Validate before interrupting anything the user currently has open.
-        parse_backup(content)
+        rows = await asyncio.to_thread(parse_backup, content)
         # Existing sessions and the in-memory vault key refer to the old data.
         sessions.close_all()
         vault.lock()
-        counts = restore_backup(db, content)
+        counts = await asyncio.to_thread(restore_tables, db, rows)
     except BackupError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True, "counts": counts, "vault_unlocked": False}
@@ -680,6 +692,7 @@ def agent_workspace_executor(
     session_id: str,
     emit,
     cancel_event: threading.Event | None = None,
+    before_shared_access=None,
 ):
     """Build a task-scoped local tool executor with an explicit shared-root gate."""
     root_access_approved = False
@@ -705,6 +718,8 @@ def agent_workspace_executor(
             emit({"type": "command_approval_resolved", "approval_id": approval_id, "approved": approved})
             if not approved:
                 raise PermissionError("用户拒绝访问共享 workspace 根目录")
+            if before_shared_access:
+                before_shared_access()
             root_access_approved = True
         return agent_workspace.execute(session_id, tool_name, arguments)
 
@@ -760,11 +775,46 @@ async def agent_chat(body: AgentChatBody):
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.get("/api/agent/status")
+def agent_status(session_id: str):
+    try:
+        sessions.get(session_id)
+        instructions = agent_workspace.agent_instructions(session_id)
+    except KeyError as exc:
+        raise HTTPException(404, "请先连接终端") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, "无法读取主机工作区说明") from exc
+    return sidebar_context_status(
+        agent_setting_row() or {}, agents.messages(session_id, include_plan=True) or [], enabled_mcp_tools(), instructions
+    )
+
+
 @app.post("/api/agent/chat/stream")
 async def agent_chat_stream(body: AgentChatBody):
-    """Stream the persistent sidebar conversation without writing into the terminal."""
+    return await sidebar_stream(body)
+
+
+@app.post("/api/agent/chat/stream/attachments")
+async def sidebar_upload(payload: str = Form(...), files: list[UploadFile] = File(...)):
     try:
-        sessions.get(body.session_id)
+        body = AgentChatBody.model_validate_json(payload)
+    except ValueError as exc:
+        raise HTTPException(422, "消息或任务参数无效") from exc
+    try:
+        attachments = await asyncio.to_thread(prepare_attachments, files)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return await sidebar_stream(body, attachments)
+
+
+async def sidebar_stream(body: AgentChatBody, attachments: Attachments | None = None):
+    """Stream the persistent sidebar conversation without writing into the terminal."""
+    display_text = body.message
+    if attachments:
+        display_text += "\n\n附件：" + "、".join(attachments.names)
+    try:
+        session = sessions.get(body.session_id)
+        owner = chat_owner(body.session_id)
         config = agent_setting_row()
         if not config:
             raise AgentError("请先在设置中配置 Agent")
@@ -785,6 +835,37 @@ async def agent_chat_stream(body: AgentChatBody):
         def emit(event: dict[str, Any]) -> None:
             loop.call_soon_threadsafe(queue.put_nowait, event)
 
+        def validate():
+            try:
+                current = sessions.get(body.session_id)
+            except KeyError as exc:
+                raise TaskStopped("SSH 连接已断开") from exc
+            if current is not session:
+                raise TaskStopped("连接已更换")
+
+        previous = None
+
+        def save_checkpoint(messages, note):
+            nonlocal previous
+            if not body.chat_id or cancel_event.is_set():
+                return
+            validate()
+            if previous is None:
+                row = db.fetchone("SELECT display FROM agent_chats WHERE id=? AND server_id=?", (body.chat_id, owner))
+                previous = _chat_json_entries(row["display"]) if row else []
+                previous.append({"kind": "message", "role": "user", "text": display_text})
+            display = list(previous)
+            if run.plan:
+                display.append({"kind": "plan", "items": run.plan})
+            display.append({"kind": "message", "role": "assistant", "text": note})
+            try:
+                store_agent_chat(body.chat_id, owner, display, messages)
+            except HTTPException as exc:
+                raise TaskStopped(str(exc.detail)) from exc
+
+        run = AgentTask(emit, cancel_event, validate,
+                        save=save_checkpoint if body.chat_id else None)
+
         def execute(command: str, timeout: int) -> dict[str, Any]:
             return execute_agent_command(
                 body.session_id, command, timeout,
@@ -794,23 +875,33 @@ async def agent_chat_stream(body: AgentChatBody):
 
         def work() -> None:
             try:
+                if not sidebar_tasks.start(body.session_id, run):
+                    raise TaskStopped("当前连接已有运行中的任务")
+                run.progress()
+                run.boundary()
                 window = detect_context_window(config["api_url"], key, config["model"], forced=bool(config.get("context_1m")))
                 result = agents.chat(
                     body.session_id, agent_message_with_terminal_context(body.message, body.terminal_context), config["api_url"], key, config["model"], execute,
                     builtin_web_search=bool(config.get("builtin_web_search", 1)),
                     mcp_tools=tools, mcp_executor=execute_mcp_tool,
-                    local_executor=agent_workspace_executor(body.session_id, emit, cancel_event),
+                    local_executor=agent_workspace_executor(body.session_id, emit, cancel_event, run.boundary),
                     workspace_instructions=agent_workspace.agent_instructions(body.session_id),
                     command_approver=agent_command_approver(body.session_id, body.permission_mode, emit, cancel_event),
                     on_event=emit, stream_response=True, cancel_event=cancel_event,
-                    context_window=window,
+                    context_window=window, task=run, attachments=attachments,
                 )
                 emit({"type": "answer", "message": result["message"], "limit_reached": bool(result.get("limit_reached"))})
+            except TaskStopped as exc:
+                emit({"type": "task_stopped", "message": run.summary(str(exc))})
             except AgentCancelled:
                 emit({"type": "cancelled", "message": "任务已停止"})
             except (AgentError, VaultError, KeyError, ValueError, OSError) as exc:
-                emit({"type": "error", "message": str(exc)})
+                message = str(exc)
+                if attachments and attachments.images and isinstance(exc, AgentError) and exc.status_code in (400, 415, 422):
+                    message = "图片请求被拒绝，请确认当前模型和接口支持视觉输入。" + message[:300]
+                emit({"type": "error", "message": message})
             finally:
+                sidebar_tasks.finish(body.session_id, run)
                 emit({"type": "done"})
 
         task = asyncio.create_task(asyncio.to_thread(work))
@@ -938,8 +1029,24 @@ def _schedule_agent_chat_title(chat_id: str) -> None:
                      name=f"chat-title-{chat_id[:8]}").start()
 
 
+def chat_owner(session_id: str) -> int:
+    try:
+        session = sessions.get(session_id)
+    except KeyError as exc:
+        raise HTTPException(404, "终端会话不存在，请先连接服务器") from exc
+    if session.server_id is not None:
+        return session.server_id
+    # Saved server IDs are positive. Zero is reserved for unidentifiable legacy chats.
+    identity = json.dumps([session.username, session.host.lower(), session.port], separators=(",", ":"))
+    return -1 - int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") // 2
+
+
 @app.get("/api/agent/chats")
-def list_agent_chats(server_id: int = 0):
+def list_agent_chats(server_id: int = 0, session_id: str | None = None):
+    if session_id:
+        server_id = chat_owner(session_id)
+    elif server_id <= 0:
+        return {"items": []}
     rows = db.fetchall(
         "SELECT id, title, display, created_at, updated_at FROM agent_chats WHERE server_id=? ORDER BY updated_at DESC, created_at DESC",
         (server_id,),
@@ -962,45 +1069,54 @@ def list_agent_chats(server_id: int = 0):
 
 @app.put("/api/agent/chats")
 def save_agent_chat(body: AgentChatSaveBody):
-    display_json = json.dumps(body.display, ensure_ascii=False, separators=(",", ":"))
-    if len(display_json.encode("utf-8")) > AGENT_CHAT_MAX_DISPLAY_BYTES:
-        raise HTTPException(413, "会话内容过大，无法保存到历史记录")
-    context_json = json.dumps(agents.messages(body.session_id) or [], ensure_ascii=False, separators=(",", ":"))
-    existing = db.fetchone("SELECT title FROM agent_chats WHERE id=?", (body.chat_id,))
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    db.execute(
-        "INSERT INTO agent_chats (id, server_id, title, display, context, created_at, updated_at) VALUES (?,?,?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET server_id=excluded.server_id, display=excluded.display, "
-        "context=excluded.context, updated_at=excluded.updated_at",
-        (body.chat_id, body.server_id, (existing["title"] if existing else "") or "",
-         display_json, context_json, now, now),
-    )
+    owner = chat_owner(body.session_id)
+    store_agent_chat(body.chat_id, owner, body.display, agents.messages(body.session_id) or [])
     _schedule_agent_chat_title(body.chat_id)
     return {"ok": True}
 
 
+def store_agent_chat(chat_id, owner, display, messages):
+    display_json = json.dumps(display, ensure_ascii=False, separators=(",", ":"))
+    if len(display_json.encode("utf-8")) > AGENT_CHAT_MAX_DISPLAY_BYTES:
+        raise HTTPException(413, "会话内容过大，无法保存到历史记录")
+    context_json = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    saved = db.execute(
+        "INSERT INTO agent_chats (id, server_id, title, display, context, created_at, updated_at) VALUES (?,?,?,?,?,?,?) "
+        "ON CONFLICT(id) DO UPDATE SET display=excluded.display, "
+        "context=excluded.context, updated_at=excluded.updated_at WHERE agent_chats.server_id=excluded.server_id",
+        (chat_id, owner, "",
+         display_json, context_json, now, now),
+    )
+    if not saved.rowcount:
+        raise HTTPException(409, "会话不属于当前主机")
+
+
 @app.post("/api/agent/chats/{chat_id}/restore")
 def restore_agent_chat(chat_id: str, body: AgentChatRestoreBody):
-    try:
-        sessions.get(body.session_id)
-    except KeyError as exc:
-        raise HTTPException(404, "终端会话不存在，请先连接服务器") from exc
-    row = db.fetchone("SELECT title, display, context FROM agent_chats WHERE id=?", (chat_id,))
+    row = db.fetchone("SELECT title, display, context FROM agent_chats WHERE id=? AND server_id=?",
+                      (chat_id, chat_owner(body.session_id)))
     if not row:
         raise HTTPException(404, "历史会话不存在或已被删除")
-    agents.restore(body.session_id, _chat_json_entries(row["context"] or "[]"))
+    display = _chat_json_entries(row["display"] or "[]")
+    agents.restore(body.session_id, _chat_json_entries(row["context"] or "[]"), plan=latest_plan(display))
     # 历史上生成失败（标题仍为空）的会话在恢复时补一次生成机会
     _schedule_agent_chat_title(chat_id)
     return {
         "id": chat_id,
         "title": (row["title"] or "").strip() or _chat_display_preview(row["display"] or "[]"),
-        "display": _chat_json_entries(row["display"] or "[]"),
+        "display": display,
     }
 
 
 @app.delete("/api/agent/chats/{chat_id}")
-def delete_agent_chat(chat_id: str):
-    db.execute("DELETE FROM agent_chats WHERE id=?", (chat_id,))
+def delete_agent_chat(chat_id: str, session_id: str | None = None, server_id: int = 0):
+    owner = chat_owner(session_id) if session_id else server_id
+    if not session_id and owner <= 0:
+        raise HTTPException(400, "请选择服务器或连接终端")
+    deleted = db.execute("DELETE FROM agent_chats WHERE id=? AND server_id=?", (chat_id, owner))
+    if not deleted.rowcount:
+        raise HTTPException(404, "历史会话不存在或已被删除")
     return {"ok": True}
 
 
@@ -1106,6 +1222,7 @@ def drop_session(session: SSHSession) -> None:
     the session unblocks every pending request so callers fail fast with 410
     instead of hanging.
     """
+    sidebar_tasks.disconnect(session.id)
     uploads.close_for_session(session.id)
     agents.clear(session.id)
     terminal_agents.clear(session.id)
@@ -1291,21 +1408,11 @@ def sftp_upload(session_id: str = Form(...), path: str = Form(...), overwrite: b
     target = clean_remote_path(posixpath.join(path, safe_name))
     try:
         with sftp_guard(session_id, timeout=SFTP_STREAM_TIMEOUT) as sftp:
-            if not overwrite:
-                try:
-                    sftp.stat(target)
-                    raise HTTPException(409, "目标文件已存在")
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
-            with sftp.open(target, "wb") as remote:
-                while chunk := file.file.read(1024 * 256):
-                    remote.write(chunk)
+            write_remote_file(sftp, target, overwrite, file.file, file.size)
         return {"ok": True, "path": target}
-    except HTTPException:
-        raise
-    except OSError as exc:
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -1498,6 +1605,23 @@ def sftp_download_progress(session_id: str | None = None):
     return {"tasks": downloads.list(session_id)}
 
 
+EDITOR_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _editor_bytes(sftp, path, size):
+    if size > EDITOR_MAX_BYTES:
+        raise HTTPException(413, "在线编辑器仅支持不超过 5 MiB 的文本文件")
+    with sftp.open(path, "rb") as remote:
+        try:
+            remote.prefetch(size, TRANSFER_PREFETCH_REQUESTS)
+        except (AttributeError, OSError, paramiko.SSHException):
+            pass
+        data = remote.read(size + 1)
+    if len(data) != size:
+        raise HTTPException(409, "读取期间文件发生变化，请重新载入")
+    return data
+
+
 @app.get("/api/sftp/editor")
 def editor_read(session_id: str, path: str):
     path = clean_remote_path(path)
@@ -1506,23 +1630,15 @@ def editor_read(session_id: str, path: str):
             info = sftp.stat(path)
             if stat.S_ISDIR(info.st_mode):
                 raise HTTPException(400, "目录不能在文件编辑器中打开")
-            if info.st_size > 5 * 1024 * 1024:
-                raise HTTPException(413, "在线编辑器仅支持不超过 5 MiB 的文本文件")
-            with sftp.open(path, "rb") as remote:
-                # read() 全量读取内部按 8 KiB 串行请求，高延迟链路慢一个
-                # 数量级；prefetch 并发预取后再从缓冲顺序读出。
-                try:
-                    remote.prefetch(info.st_size, TRANSFER_PREFETCH_REQUESTS)
-                except Exception:
-                    pass
-                data = remote.read()
+            data = _editor_bytes(sftp, path, info.st_size)
         if b"\x00" in data:
             raise HTTPException(415, "检测到二进制内容，无法作为文本编辑")
         try:
             content = data.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise HTTPException(415, "文件不是 UTF-8 文本，暂不支持在线编辑") from exc
-        return {"path": path, "name": posixpath.basename(path), "content": content, "mtime": int(info.st_mtime), "size": info.st_size}
+        return {"path": path, "name": posixpath.basename(path), "content": content, "mtime": int(info.st_mtime),
+                "size": info.st_size, "sha256": hashlib.sha256(data).hexdigest()}
     except HTTPException:
         raise
     except OSError as exc:
@@ -1534,40 +1650,28 @@ def editor_save(body: EditorSaveBody):
     path = clean_remote_path(body.path)
     if "\x00" in body.content:
         raise HTTPException(400, "文本中不能包含 NUL 字符")
-    temp_path = posixpath.join(posixpath.dirname(path), f".{posixpath.basename(path)}.webssh-{secrets.token_hex(6)}.tmp")
     try:
         with sftp_guard(body.session_id, timeout=SFTP_STREAM_TIMEOUT) as sftp:
-            current = sftp.stat(path)
-            if body.expected_mtime is not None and int(current.st_mtime) != body.expected_mtime and not body.force:
-                raise HTTPException(409, "远端文件已被其他程序修改，请重新载入或确认覆盖")
+            def check_target(current):
+                if current is None:
+                    raise HTTPException(409, "远端文件已被删除，请检查远端目录")
+                if body.force:
+                    return
+                # Check after staging. SFTP mtimes have only second precision.
+                changed = body.expected_mtime is not None and int(current.st_mtime) != body.expected_mtime
+                if body.expected_sha256 and not changed:
+                    original = _editor_bytes(sftp, path, current.st_size)
+                    changed = hashlib.sha256(original).hexdigest() != body.expected_sha256
+                if changed:
+                    raise HTTPException(409, "远端文件已被其他程序修改，请重新载入或确认覆盖")
+
             data = body.content.encode("utf-8")
-            with sftp.open(temp_path, "wb") as remote:
-                remote.set_pipelined(True)
-                for offset in range(0, len(data), 256 * 1024):
-                    remote.write(data[offset:offset + 256 * 1024])
-            sftp.chmod(temp_path, current.st_mode & 0o7777)
-            try:
-                sftp.posix_rename(temp_path, path)
-            except (AttributeError, OSError):
-                backup_path = path + f".webssh-backup-{secrets.token_hex(6)}"
-                sftp.rename(path, backup_path)
-                try:
-                    sftp.rename(temp_path, path)
-                except OSError:
-                    sftp.rename(backup_path, path)
-                    raise
-                try: sftp.remove(backup_path)
-                except OSError: pass
+            write_remote_file(sftp, path, True, io.BytesIO(data), len(data), check_target=check_target)
             saved = sftp.stat(path)
-        return {"ok": True, "mtime": int(saved.st_mtime), "size": saved.st_size}
+        return {"ok": True, "mtime": int(saved.st_mtime), "size": saved.st_size, "sha256": hashlib.sha256(data).hexdigest()}
     except HTTPException:
         raise
-    except OSError as exc:
-        try:
-            with sftp_guard(body.session_id) as sftp:
-                sftp.remove(temp_path)
-        except Exception:
-            pass
+    except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
@@ -1653,7 +1757,7 @@ async def terminal_socket(ws: WebSocket):
                 except (OSError, EOFError, AttributeError, paramiko.SSHException):
                     os_type = "default"
             db.execute("UPDATE servers SET last_connected_at=CURRENT_TIMESTAMP,os_type=? WHERE id=?", (os_type, server_id))
-        await ws.send_json({"type": "connected", "session_id": session.id})
+        await ws.send_json({"type": "connected", "session_id": session.id, "host_changed": host_identity_changed})
 
         async def send_output():
             while session and not session.channel.closed:
@@ -1687,10 +1791,13 @@ async def terminal_socket(ws: WebSocket):
 
         input_task = asyncio.create_task(receive_input())
         try:
-            await asyncio.wait((output_task, input_task), return_when=asyncio.FIRST_COMPLETED)
+            finished, _ = await asyncio.wait((output_task, input_task), return_when=asyncio.FIRST_COMPLETED)
+            for completed in finished:
+                completed.result()
         finally:
             output_task.cancel()
             input_task.cancel()
+            await asyncio.gather(output_task, input_task, return_exceptions=True)
     except WebSocketDisconnect:
         pass
     except (VaultError, paramiko.AuthenticationException, ValueError, OSError) as exc:
@@ -1701,6 +1808,7 @@ async def terminal_socket(ws: WebSocket):
         except Exception: pass
     finally:
         if session:
+            sidebar_tasks.disconnect(session.id)
             uploads.close_for_session(session.id)
             agents.clear(session.id)
             terminal_agents.clear(session.id)

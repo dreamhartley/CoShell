@@ -4,15 +4,47 @@ import re
 import quickjs
 
 
+JS_ROOT = Path("static/js")
+ENTRY = Path("static/app.js")
+IMPORT = re.compile(r"""^import (?:\{([^}]+)\} from )?['"]([^'"]+)['"];?""", re.M)
+EXPORT = re.compile(r"^export \{([^}]+)\};?", re.M)
+
+
+def js_source(*names):
+    paths = [ENTRY if name == "app" else JS_ROOT / f"{name}.js" for name in names]
+    return "\n".join(path.read_text(encoding="utf-8") for path in paths or [ENTRY, *sorted(JS_ROOT.glob("*.js"))])
+
+
 def test_app_javascript_parses():
-    source = Path("static/app.js").read_text(encoding="utf-8")
-    # Compiles the complete browser script without executing DOM-dependent code.
-    quickjs.Context().eval(f"new Function({source!r})")
+    """Check the module graph without running browser-dependent event handlers."""
+    sources = {path: path.read_text(encoding="utf-8") for path in [ENTRY, *JS_ROOT.glob("*.js")]}
+    visited = set()
+
+    def visit(path, parents):
+        assert path not in parents, f"Circular import: {parents} -> {path}"
+        if path in visited:
+            return
+        source = sources[path]
+        for names, relative in IMPORT.findall(source):
+            target = path.parent / relative
+            assert target in sources, f"{path} imports missing {target}"
+            visit(target, [*parents, path])
+            if names:
+                exports = EXPORT.search(sources[target])
+                assert exports, f"{target} has no exports"
+                assert set(map(str.strip, names.split(","))) <= set(map(str.strip, exports[1].split(",")))
+        # QuickJS has no filesystem loader. Compile each module with stub imports.
+        body = IMPORT.sub(lambda m: "const {" + m[1] + "} = {};" if m[1] else "", source)
+        quickjs.Context().eval(f"new Function({EXPORT.sub('', body)!r})")
+        visited.add(path)
+
+    visit(ENTRY, [])
+    assert visited == sources.keys()
 
 
 def test_welcome_greeting_uses_local_time_periods_and_all_configured_copy():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = js_source("app")
 
     assert 'id="welcome-greeting"' in html
     assert "从主机库选择一台服务器，和 Agent 一起开始工作" not in html
@@ -45,7 +77,7 @@ def test_welcome_greeting_uses_local_time_periods_and_all_configured_copy():
 
 def test_theme_picker_exposes_all_themes_and_removes_quick_toggle():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("theme")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     themes = ("dark", "light", "fresh", "ocean", "midnight")
@@ -60,7 +92,7 @@ def test_theme_picker_exposes_all_themes_and_removes_quick_toggle():
 
 def test_theme_panel_customizes_terminal_background_with_theme_mask():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("theme", "terminal", "app")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     theme_panel = html[html.index('id="settings-theme"'):html.index('id="settings-backup"')]
@@ -98,7 +130,7 @@ def test_theme_panel_customizes_terminal_background_with_theme_mask():
     assert "readBackgroundImageFile(file)" in javascript
     assert "toDataURL('image/jpeg',0.86)" in javascript
     assert "classList.toggle('has-background',active)" in javascript
-    assert "await Promise.all([restoreTheme(),restoreTerminalBackground()])" in javascript
+    assert "await Promise.all([restoreTheme(), restoreTerminalBackground()])" in javascript
     assert "$('#background-toggle').textContent=background.image?'移除背景':'设置背景'" in javascript
     assert "state.terminalBackground.image?removeTerminalBackground():$('#background-input').click()" in javascript
     assert "$('#background-preview-text').classList.toggle('hidden',!background.image)" in javascript
@@ -119,7 +151,7 @@ def test_theme_panel_customizes_terminal_background_with_theme_mask():
 
 
 def test_terminal_background_helpers_clamp_and_map_slider_values():
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = js_source("theme")
     helpers = source[source.index("function backgroundPercent"):source.index("function applyTerminalBackground")]
     context = quickjs.Context()
     result = context.eval(
@@ -146,7 +178,7 @@ def test_terminal_background_helpers_clamp_and_map_slider_values():
 
 def test_settings_vault_merges_lock_unlock_into_summary_button():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("settings")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     summary_line = next(line for line in html.splitlines() if 'id="settings-vault-status"' in line)
@@ -165,7 +197,7 @@ def test_settings_vault_merges_lock_unlock_into_summary_button():
 
 def test_settings_exposes_backup_and_restore_controls():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("settings")
 
     assert 'data-settings-panel="backup"' in html
     assert 'id="backup-download"' in html
@@ -177,7 +209,7 @@ def test_settings_exposes_backup_and_restore_controls():
 
 def test_settings_exposes_release_update_and_thanks_page():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("updates", "app")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     assert 'data-settings-panel="update"' in html
@@ -197,13 +229,13 @@ def test_settings_exposes_release_update_and_thanks_page():
     assert "update-status-detail" not in javascript
     assert "check_for_updates" in javascript
     assert "download_and_install_update" in javascript
-    assert "if(state.appInfo?.packaged)checkForUpdates(false)" in javascript
+    assert "if (state.appInfo?.packaged) checkForUpdates(false)" in javascript
     assert ".update-app-icon{display:block;width:132px;height:132px;margin:0 auto" in css
 
 
 def test_settings_can_generate_and_optionally_import_ssh_key_pair():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("settings")
 
     assert 'id="ssh-key-generate-toggle"' in html
     assert 'id="ssh-key-generate-form"' in html
@@ -215,7 +247,7 @@ def test_settings_can_generate_and_optionally_import_ssh_key_pair():
 
 
 def test_ssh_key_list_uses_icon_edit_and_delete_buttons():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("settings")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     assert '<button class="ssh-key-edit" title="编辑密钥" aria-label="编辑密钥"></button>' in javascript
@@ -230,7 +262,7 @@ def test_ssh_key_list_uses_icon_edit_and_delete_buttons():
 
 def test_frontend_uses_themed_prompts_instead_of_browser_dialogs():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source()
 
     assert 'id="app-prompt-dialog"' in html
     assert "themedConfirm" in javascript
@@ -241,7 +273,7 @@ def test_frontend_uses_themed_prompts_instead_of_browser_dialogs():
 
 def test_browser_autofill_is_disabled_for_forms_and_credentials():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("forms")
 
     forms = re.findall(r"<form\b[^>]*>", html)
     assert forms
@@ -253,18 +285,15 @@ def test_browser_autofill_is_disabled_for_forms_and_credentials():
 
 
 def test_server_deletion_offers_workspace_cleanup():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("hosts")
 
     assert "对应 workspace 中的所有文件" in javascript
     assert "delete_workspace=${deleteWorkspace}" in javascript
 
 
 def test_server_editor_switches_authentication_fields():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
-    source = javascript[
-        javascript.index("function updateServerEditorAuthFields"):
-        javascript.index("async function loadShortcuts")
-    ]
+    source = js_source("hosts")
+    source = source[source.index("function updateServerEditorAuthFields"):]
 
     assert "form.elements.auth_type.addEventListener('change'" in source
     assert "form.elements.ssh_key_id.addEventListener('change'" in source
@@ -318,7 +347,7 @@ def test_server_editor_switches_authentication_fields():
 
 
 def test_terminal_has_custom_context_menu_actions():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("terminal")
 
     assert "showTerminalMenu(event,tab)" in javascript
     for label in ("复制", "粘贴", "Agent 命令", "全选终端内容", "清空终端显示", "断开连接", "重新连接"):
@@ -336,13 +365,10 @@ def test_sftp_is_the_default_sidebar_panel():
 
 
 def test_sftp_uses_vscode_file_type_icons():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("file-paths", "sftp")
     css = Path("static/app.css").read_text(encoding="utf-8")
     icon_dir = Path("static/icons/files")
-    icon_source = javascript[
-        javascript.index("const sftpIconByExtension="):
-        javascript.index("function renderFiles")
-    ]
+    icon_source = js_source("file-paths").split("export {")[0]
 
     cases = quickjs.Context().eval(
         icon_source
@@ -390,12 +416,9 @@ def test_sftp_uses_vscode_file_type_icons():
 
 
 def test_terminal_clipboard_prefers_native_desktop_bridge():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("menus", "terminal")
 
-    clipboard_source = javascript[
-        javascript.index("function desktopClipboard"):
-        javascript.index("async function disconnectTerminal")
-    ]
+    clipboard_source = js_source("menus")
     terminal_source = javascript[
         javascript.index("function newTerminal"):
         javascript.index("function activateTab")
@@ -413,7 +436,7 @@ def test_terminal_clipboard_prefers_native_desktop_bridge():
 
 
 def test_connected_host_count_is_synced_to_desktop_close_guard():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("terminal")
     update_count = javascript.split("function updateCount()", 1)[1].split("\n", 1)[0]
 
     assert "t.status==='connected'" in update_count
@@ -422,10 +445,10 @@ def test_connected_host_count_is_synced_to_desktop_close_guard():
 
 def test_shortcuts_use_compact_rows_context_menu_and_code_editor():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("shortcuts", "forms", "menus", "core")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
-    shortcut_source = javascript[javascript.index("async function loadShortcuts"):javascript.index("function openEditor")]
+    shortcut_source = js_source("shortcuts")
     assert "group_name" not in shortcut_source
     assert "shortcut-row" in shortcut_source
     assert "shortcut-menu-button" in shortcut_source
@@ -454,7 +477,7 @@ def test_shortcuts_use_compact_rows_context_menu_and_code_editor():
 
 
 def test_shortcut_editor_blank_click_uses_visible_column_instead_of_long_line_end():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("forms")
     handler_source = javascript[
         javascript.index("function keepShortcutBlankClickInView"):
         javascript.index("function openEditor")
@@ -498,7 +521,7 @@ def test_shortcut_editor_blank_click_uses_visible_column_instead_of_long_line_en
 
 def test_host_library_replaces_sidebar_server_panel_and_supports_card_actions():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("hosts")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     assert 'data-panel="servers"' not in html
@@ -540,7 +563,7 @@ def test_host_library_replaces_sidebar_server_panel_and_supports_card_actions():
 
 
 def test_changed_host_key_dialog_allows_explicit_retrust():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("terminal")
 
     assert "信任新指纹并连接" in javascript
     assert "请先通过可信渠道核对新指纹" in javascript
@@ -549,7 +572,7 @@ def test_changed_host_key_dialog_allows_explicit_retrust():
 
 
 def test_local_terminal_prompt_is_single_and_pinned_to_bottom():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("terminal")
 
     assert "if(tab.localPromptShown)return" in javascript
     assert "writeAtTerminalBottom" in javascript
@@ -563,7 +586,7 @@ def test_local_terminal_prompt_is_single_and_pinned_to_bottom():
 
 
 def test_terminal_size_is_forced_to_remote_after_connection():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("terminal")
 
     assert "function syncTerminalSize(tab" in javascript
     assert "tab.fit.fit();syncTerminalSize(tab)" in javascript
@@ -583,7 +606,7 @@ def test_terminal_size_is_forced_to_remote_after_connection():
 
 def test_agent_sidebar_has_streaming_chat_and_keeps_answers_out_of_terminal():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("agent-view", "agent-chat", "state", "commands", "attachments")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     assert 'data-panel="agent"' in html
@@ -686,7 +709,7 @@ def test_agent_sidebar_has_streaming_chat_and_keeps_answers_out_of_terminal():
 
 
 def test_terminal_agent_is_an_isolated_contextual_quick_fix():
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("terminal-context", "terminal-agent", "terminal", "agent-view", "agent-chat")
     css = Path("static/app.css").read_text(encoding="utf-8")
 
     assert "function recentTerminalContext(tab,command='')" in javascript
@@ -754,7 +777,7 @@ def test_terminal_agent_is_an_isolated_contextual_quick_fix():
 
 
 def test_terminal_agent_redacts_context_and_parses_quick_fix_modes():
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = js_source("terminal-context", "terminal-agent")
     redact_source = source[source.index("function redactTerminalContext"):source.index("function terminalBufferText")]
     parse_source = source[source.index("function parseTerminalAgentRequest"):source.index("async function resetTerminalAgent")]
     context = quickjs.Context()
@@ -777,7 +800,7 @@ def test_terminal_agent_redacts_context_and_parses_quick_fix_modes():
 
 
 def test_terminal_agent_autocomplete_lists_every_documented_subcommand():
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = js_source("terminal-agent")
     completion_source = source[source.index("const TERMINAL_AGENT_COMPLETIONS="):source.index("function createTerminalAgentAutocomplete")]
     context = quickjs.Context()
     values = context.eval(completion_source + "JSON.stringify(TERMINAL_AGENT_COMPLETIONS.map(item=>item.value.trim()))")
@@ -785,7 +808,7 @@ def test_terminal_agent_autocomplete_lists_every_documented_subcommand():
 
 
 def test_streaming_markdown_parser_advances_on_incomplete_prefixes():
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = js_source("agent-view")
     markdown_functions = source[source.index("function appendAgentMarkdownInline"):source.index("function renderAgentChat(){")]
     dom_stub = """
     const document={
@@ -800,7 +823,7 @@ def test_streaming_markdown_parser_advances_on_incomplete_prefixes():
 
 
 def test_agent_markdown_renders_table_after_unseparated_title():
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = js_source("agent-view")
     markdown_functions = source[source.index("function appendAgentMarkdownInline"):source.index("function renderAgentChat(){")]
     dom_stub = """
     const document={
@@ -816,7 +839,7 @@ def test_agent_markdown_renders_table_after_unseparated_title():
 
 def test_agent_settings_has_forced_1m_context_toggle_below_model():
     html = Path("static/index.html").read_text(encoding="utf-8")
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("settings")
 
     form = html[html.index('id="agent-settings-form"'):html.index('id="settings-theme"')]
     model_line = next(line for line in form.splitlines() if 'name="model_custom"' in line)
@@ -829,8 +852,153 @@ def test_agent_settings_has_forced_1m_context_toggle_below_model():
 
 def test_agent_history_does_not_display_model():
     """会话与模型分离：历史会话列表不再渲染模型标签。"""
-    javascript = Path("static/app.js").read_text(encoding="utf-8")
+    javascript = js_source("agent-history")
     stylesheet = Path("static/app.css").read_text(encoding="utf-8")
     assert "item.model" not in javascript
     assert "agent-history-model" not in javascript
     assert "agent-history-model" not in stylesheet
+
+
+def test_backup_json_attachment_is_downloadable():
+    source = js_source("core")
+    ctx = quickjs.Context()
+    ctx.eval(source[source.index("async function api("):source.index("function toast(")])
+    ctx.eval("""
+        class FormData {}
+        let attachment=true, downloaded=false, parsed=false;
+        async function fetch(){
+          return {ok:true, headers:{get:name=>name==='content-type'?'application/json':attachment?'attachment; filename="backup.json"':''},
+                  blob:()=>{downloaded=true}, json:()=>{parsed=true}};
+        }
+        api('/api/backup').then(res=>res.blob());
+    """)
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("downloaded && !parsed")
+    ctx.eval("attachment=false; api('/api/servers')")
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("parsed")
+
+
+def test_agent_reconnect_restores_before_allowing_input_and_ignores_stale_response():
+    source = js_source("agent-history", "terminal")
+    assert "resumeAgentChat(tab,m.host_changed)" in source
+    ctx = quickjs.Context()
+    ctx.eval(source[source.index("function agentHistoryQuery("):source.index("function renderAgentHistoryList(")])
+    ctx.eval("""
+        const tab={sessionId:'new',agentChatId:'chat-123',agentChat:[]};
+        let finish,body,warning;
+        function api(path,opts){body=JSON.parse(opts.body);return new Promise(resolve=>finish=resolve)}
+        function renderAgentChat(){}
+        function toast(msg){warning=msg}
+        resumeAgentChat(tab,false);
+    """)
+    def drain():
+        while ctx.execute_pending_job():
+            pass
+    drain()
+    assert ctx.eval("tab.agentRestoring && body.session_id==='new' && agentHistoryQuery(tab)==='session_id=new'")
+    ctx.eval("finish({display:['restored']})")
+    drain()
+    assert ctx.eval("!tab.agentRestoring && tab.agentChat[0]==='restored'")
+    ctx.eval("resumeAgentChat(tab,false)")
+    drain()
+    ctx.eval("tab.sessionId='another';finish({display:['stale']})")
+    drain()
+    assert ctx.eval("tab.agentChat[0]==='restored'")
+    ctx.eval("resumeAgentChat(tab,true)")
+    drain()
+    assert ctx.eval("!!warning && !tab.agentChatId && !tab.agentChat.length && !tab.agentRestoring")
+
+
+def test_agent_composer_buttons_share_icon_style():
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    css = Path("static/app.css").read_text(encoding="utf-8")
+    group = html.split('class="agent-attach-actions"', 1)[1].split("</div>", 1)[0]
+    for name in ("agent-attach-file", "agent-attach-terminal"):
+        button = group.split(f'id="{name}"', 1)[1].split("</button>", 1)[0]
+        assert 'aria-label=' in button and '<svg viewBox="0 0 24 24"' in button
+    assert ".agent-attach-actions svg{" in css and "stroke-linecap:round" in css
+    assert '.agent-attach-actions button[aria-pressed="true"]' in css
+
+
+def test_sidebar_keeps_stop_and_elapsed_time_without_pause_or_budget():
+    source = js_source()
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    assert "agent-pause" not in html + source and "/api/agent/task/control" not in source
+    assert "agent-budget" not in html + source and "nextBudget" not in source
+    assert "tab.agentAbortController?.abort()" in source
+    ctx = quickjs.Context()
+    ctx.eval(source[source.index("function agentProcessLabel"):source.index("function startAgentProcess")])
+    assert ctx.eval("agentProcessLabel({status:'done',startedAt:1000,completedAt:8000,metrics:{reported:900}})") == "已处理 7s"
+
+
+def test_sidebar_status_is_local_and_preserves_attachments():
+    source = js_source("agent-status", "commands")
+    html = Path("static/index.html").read_text(encoding="utf-8")
+    assert "附件将发给当前模型，仅本次任务可用" not in html
+    assert html.index('id="agent-status"') < html.index('id="agent-chat-input"')
+    ctx = quickjs.Context()
+    ctx.eval("""
+        const controls={},calls=[];
+        function element(){return {style:{},parentElement:{},classList:{toggle(){}},children:[],
+            focus(){},setSelectionRange(){},setAttribute(k,v){this[k]=v},removeAttribute(k){delete this[k]},
+            scrollIntoView(){},append(...nodes){this.children.push(...nodes)},replaceChildren(){this.children=[]}}}
+        const document={createElement:element},$=id=>controls[id]??(controls[id]=element());
+        const tab={sessionId:'s1',agentFiles:['pending'],agentChatId:'one',agentChat:[
+          {kind:'message',text:'hello'},
+          {kind:'process',metrics:{reported:1200,estimated:0}},
+          {kind:'process',metrics:{reported:0,estimated:300}}
+        ]};
+        let current=tab;
+        const activeTab=()=>current;
+        async function api(path){calls.push(path);return {model:'local-model',window:8000,used:2000}}
+        function submit(){ $('#agent-chat-input').value=' /status ';$('#agent-chat-form').onsubmit({preventDefault(){}}) }
+    """)
+    ctx.eval(EXPORT.sub("", IMPORT.sub("", source)).split("function showAgentComposerMenu(")[0])
+    ctx.eval("""
+        function type(value){commandInput.value=value;commandInput.oninput()}
+        function key(key){commandInput.onkeydown({key,preventDefault(){}})}
+        type('/');
+    """)
+    assert ctx.eval("!commandMenu.hidden && commandMenu.children.length===1")
+    assert ctx.eval("commandMenu.children[0].children[0].textContent==='/status'")
+    ctx.eval("commandMenu.children[0].onclick()")
+    assert ctx.eval("commandMenu.hidden && commandInput.value==='/status' && !calls.length")
+    ctx.eval("type('/st');key('Tab')")
+    assert ctx.eval("commandMenu.hidden && commandInput.value==='/status' && !calls.length")
+    ctx.eval("type('/');key('Escape')")
+    assert ctx.eval("commandMenu.hidden && commandInput.value==='/'")
+    ctx.eval("type('/var/log')")
+    assert ctx.eval("commandMenu.hidden")
+    ctx.eval("AGENT_SLASH_COMMANDS.push({name:'/other',description:'other'});type('/');key('ArrowDown');key('Enter')")
+    assert ctx.eval("commandInput.value==='/other' && commandMenu.hidden && !calls.length")
+    ctx.eval("submit()")
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("calls.length===1 && calls[0]==='/api/agent/status?session_id=s1'")
+    assert ctx.eval("tab.agentFiles.length===1 && tab.agentChat.length===3 && !$('#agent-status').hidden")
+    assert ctx.eval("sessionTokenUsage(tab.agentChat).reported===1200 && sessionTokenUsage(tab.agentChat).estimated===300")
+    assert ctx.eval("$('#agent-status-fill').style.width==='25%' && $('#agent-status-context').textContent.includes('75%')")
+    assert ctx.eval("$('#agent-status-detail').textContent.includes('本地估算')")
+    ctx.eval("$('#agent-chat-input').onkeydown({key:'Escape',preventDefault(){}})")
+    assert ctx.eval("$('#agent-status').hidden && tab.agentStatus===null")
+    # A late response belongs to the original tab, even while another is visible.
+    ctx.eval("""
+        submit();
+        current={sessionId:'s2',agentChatId:'other',agentChat:[
+          {kind:'process',metrics:{reported:222,estimated:0}}
+        ]};
+        submit();
+    """)
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("$('#agent-status-tokens').textContent==='222'")
+    assert ctx.eval("tab.agentStatus.sessionId==='s1' && tab.agentFiles[0]==='pending'")
+    ctx.eval("current=tab;renderAgentStatus(tab)")
+    assert ctx.eval("$('#agent-status-tokens').textContent.startsWith('≈ ')")
+    ctx.eval("hideAgentStatus();submit();tab.agentChatId='two';tab.agentChat=[]")
+    while ctx.execute_pending_job():
+        pass
+    assert ctx.eval("tab.agentStatus===null && sessionTokenUsage(tab.agentChat).reported===0")

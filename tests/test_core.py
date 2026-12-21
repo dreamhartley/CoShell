@@ -253,43 +253,25 @@ def test_session_registry_evicts_inactive_transport():
     assert client.closed
 
 
-class FakeRemote:
-    def __init__(self):
-        self.data = bytearray()
-        self.closed = False
-    def set_pipelined(self, value): pass
-    def write(self, chunk): self.data.extend(chunk)
-    def flush(self): pass
-    def close(self): self.closed = True
-
-
-class FakeSftp:
-    def __init__(self):
-        self.remote = FakeRemote()
-        self.removed = []
-    def lstat(self, path): raise FileNotFoundError(path)
-    def open(self, path, mode): return self.remote
-    def remove(self, path): self.removed.append(path)
-
-
 def test_chunk_upload_tracks_remote_progress():
-    registry, sftp = UploadRegistry(), FakeSftp()
+    registry, sftp = UploadRegistry(), MemorySftp()
     item = registry.create("ssh-1", sftp, "/tmp/big.bin", 6, False)
     assert registry.write(item.id, 0, b"abc").written == 3
     with pytest.raises(ValueError):
         registry.write(item.id, 1, b"bad offset")
     assert registry.write(item.id, 3, b"def").written == 6
     finished = registry.finish(item.id)
-    assert bytes(sftp.remote.data) == b"abcdef"
-    assert finished.written == 6 and sftp.remote.closed
+    assert sftp.files["/tmp/big.bin"] == b"abcdef"
+    assert finished.written == 6 and finished.staged.file.closed
 
 
 def test_aborted_upload_removes_partial_file():
-    registry, sftp = UploadRegistry(), FakeSftp()
+    registry, sftp = UploadRegistry(), MemorySftp()
     item = registry.create("ssh-1", sftp, "/tmp/partial.bin", 10, False)
     registry.write(item.id, 0, b"abc")
     registry.abort(item.id)
-    assert sftp.removed == ["/tmp/partial.bin"]
+    assert "/tmp/partial.bin" not in sftp.files
+    assert item.staged.temporary not in sftp.files
 
 
 class MemorySftpFile(io.BytesIO):
@@ -322,7 +304,7 @@ class MemorySftp:
         return self.stat(path)
     def stat(self, path):
         if path not in self.files: raise FileNotFoundError(path)
-        return SimpleNamespace(st_mode=self.modes.get(path, stat.S_IFREG | 0o644), st_size=len(self.files[path]))
+        return SimpleNamespace(st_mode=self.modes.get(path, stat.S_IFREG | 0o644), st_size=len(self.files[path]), st_mtime=100)
     def chmod(self, path, mode):
         if path not in self.files: raise FileNotFoundError(path)
         self.modes[path] = (self.stat(path).st_mode & ~0o7777) | (mode & 0o7777)
@@ -330,11 +312,17 @@ class MemorySftp:
         if mode == "rb":
             if path not in self.files: raise FileNotFoundError(path)
             return MemorySftpFile(self.files[path])
-        if mode == "wb":
+        if mode in ("wb", "wx"):
+            self.files[path] = b""
             return MemorySftpFile(on_close=lambda value: self.files.__setitem__(path, value))
         raise ValueError(mode)
-    def posix_rename(self, source, destination): self.files[destination] = self.files.pop(source)
-    def rename(self, source, destination): self.posix_rename(source, destination)
+    def posix_rename(self, source, destination):
+        self.files[destination] = self.files.pop(source)
+        self.modes[destination] = self.modes.pop(source, stat.S_IFREG | 0o644)
+    def rename(self, source, destination):
+        if destination in self.files:
+            raise FileExistsError(destination)
+        MemorySftp.posix_rename(self, source, destination)
     def remove(self, path):
         if path not in self.files: raise FileNotFoundError(path)
         del self.files[path]
@@ -936,6 +924,7 @@ def test_agent_retries_streaming_failure_and_clears_partial_answer(monkeypatch):
 def test_agent_round_limit_returns_summary_and_marks_limit(monkeypatch):
     def fake_request(*_args, **kwargs):
         payload = kwargs["payload"]
+        assert sum(m["role"] == "system" for m in payload["messages"]) == 1
         if "tools" not in payload:  # 轮数上限后的最终总结请求不带工具
             return {"choices": [{"message": {"content": "已达上限，先总结到这里。"}}]}
         return {"choices": [{"message": {"content": "", "tool_calls": [
@@ -1678,13 +1667,42 @@ def test_server_address_change_resets_cached_os_icon(monkeypatch, tmp_path):
     assert database.fetchone("SELECT os_type FROM servers WHERE id=?", (server_id,))["os_type"] == "ubuntu"
 
     access_changed = ServerBody(name="renamed", host="old.example.test", port=22, username="admin", note="updated")
-    assert main_app.update_server(server_id, access_changed)["os_type"] == "default"
+    assert main_app.update_server(server_id, access_changed, reuse_context=True)["os_type"] == "default"
 
     database.execute("UPDATE servers SET os_type='ubuntu' WHERE id=?", (server_id,))
     moved = ServerBody(name="renamed", host="new.example.test", port=2222, username="admin", note="updated")
-    result = main_app.update_server(server_id, moved)
+    result = main_app.update_server(server_id, moved, reuse_context=True)
     assert result["os_type"] == "default"
     assert database.fetchone("SELECT os_type FROM servers WHERE id=?", (server_id,))["os_type"] == "default"
+    database.close()
+
+
+@pytest.mark.parametrize("change", [{"host":"new.test"}, {"port":2222}, {"username":"other"}])
+def test_changed_target_needs_explicit_reuse_or_independent_record(monkeypatch, tmp_path, change):
+    from app.agent_workspace import AgentWorkspace
+
+    database = Database(tmp_path / "hosts.db")
+    monkeypatch.setattr(main_app, "db", database)
+    monkeypatch.setattr(main_app, "vault", Vault(database))
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _: None)
+    monkeypatch.setattr(main_app, "agent_workspace", workspace)
+    client = TestClient(main_app.app)
+    original = dict(name="old", host="old.test", username="user", port=22)
+    host_id = client.post("/api/servers", json=original).json()["id"]
+    workspace.server_root(host_id).mkdir()
+    note = workspace.server_root(host_id) / "AGENTS.md"
+    note.write_text("old notes", encoding="utf8")
+    main_app.store_agent_chat("old-chat", host_id, [], [])
+    updated = {**original, **change}
+    url = f"/api/servers/{host_id}"
+    assert client.put(url, json=updated).status_code == 409
+    assert database.fetchone("SELECT host,username,port,name FROM servers WHERE id=?", (host_id,)) == original
+    new_id = client.post("/api/servers", json=updated).json()["id"]
+    assert new_id != host_id and not workspace.server_workspace_exists(new_id)
+    assert not client.get(f"/api/agent/chats?server_id={new_id}").json()["items"]
+    assert client.put(url + "?reuse_context=true", json=updated).status_code == 200
+    assert note.read_text(encoding="utf8") == "old notes"
+    assert client.get(f"/api/agent/chats?server_id={host_id}").json()["items"][0]["id"] == "old-chat"
     database.close()
 
 
@@ -1766,6 +1784,7 @@ def test_agent_chat_history_save_list_restore_delete(monkeypatch, tmp_path):
     monkeypatch.setattr(main_app, "_schedule_agent_chat_title", lambda _chat_id: None)
 
     session_id = "history-test-session"
+    monkeypatch.setattr(main_app.sessions, "get", lambda sid: SimpleNamespace(server_id=7))
     context = [{"role": "user", "content": "查看 nginx 状态"}, {"role": "assistant", "content": "nginx 正在运行"}]
     main_app.agents.restore(session_id, context)
 
@@ -1808,7 +1827,7 @@ def test_agent_chat_history_save_list_restore_delete(monkeypatch, tmp_path):
 
     def fake_sessions_get(session_id):
         if session_id == "history-test-session":
-            return SimpleNamespace()
+            return SimpleNamespace(server_id=7)
         raise KeyError(session_id)
 
     monkeypatch.setattr(main_app.sessions, "get", fake_sessions_get)
@@ -1825,7 +1844,7 @@ def test_agent_chat_history_save_list_restore_delete(monkeypatch, tmp_path):
         main_app.restore_agent_chat("chat-missing", AgentChatRestoreBody(session_id=session_id))
     assert exc.value.status_code == 404
 
-    assert main_app.delete_agent_chat("chat-history-0001")["ok"] is True
+    assert main_app.delete_agent_chat("chat-history-0001", server_id=7)["ok"] is True
     assert main_app.list_agent_chats(server_id=7)["items"] == []
     main_app.agents.clear(session_id)
     database.close()
@@ -1900,3 +1919,215 @@ def test_agent_chat_title_generation_and_fallback(monkeypatch, tmp_path):
         main_app._chat_title_attempts.pop(chat_id, None)
         main_app._chat_title_pending.discard(chat_id)
     database.close()
+
+
+def test_agent_prompt_only_once_across_turns_and_legacy_restore(monkeypatch):
+    registry = AgentRegistry()
+    registry.restore("s", [{"role": "system", "content": "stale"}] * 3)
+    requests = []
+
+    def reply(base, key, model, payload, **kwargs):
+        requests.append(list(payload["messages"]))
+        return {"content": "ok"}
+
+    monkeypatch.setattr("app.agent._chat_completion_request", reply)
+    for i in range(5):
+        registry.chat("s", "hello", "https://example.test", "key", "model", lambda *_: {},
+                      workspace_instructions=f"host-note-{i}")
+        prompts = [m["content"] for m in requests[-1] if m["role"] == "system"]
+        assert len(prompts) == 1 and f"host-note-{i}" in prompts[0]
+        assert len(requests[-1]) == 2 * (i + 1)
+        assert all(m["role"] != "system" for m in registry.messages("s"))
+
+
+def test_old_prompts_cleaned_on_upgrade_and_restore(tmp_path):
+    path = tmp_path / "migration.db"
+    db = Database(path)
+    history = [{"role": "user", "content": "system"}, {"role": "assistant", "content": "ok"}]
+    raw = json.dumps([{"role": "system", "content": "old"}] * 2 + history)
+    db.execute("INSERT INTO agent_chats(id,context,created_at,updated_at) VALUES('a',?,'1','2')", (raw,))
+    backup = create_backup(db)
+    db.execute("PRAGMA user_version=0")
+    db.close()
+    db = Database(path)
+    assert json.loads(db.fetchone("SELECT context FROM agent_chats")["context"]) == history
+    restore_backup(db, backup)
+    assert json.loads(db.fetchone("SELECT context FROM agent_chats")["context"]) == history
+    db.close()
+
+
+def test_backup_large_history_and_limits(tmp_path, monkeypatch):
+    db = Database(tmp_path / "large.db")
+    for i in range(17):
+        db.execute("INSERT INTO agent_chats(id,display,created_at,updated_at) VALUES(?,?,'1','2')",
+                   (str(i), json.dumps([{"text": "x" * 1024**2}])))
+    data = create_backup(db)
+    assert len(data) > 16 * 1024**2
+    assert restore_backup(db, data)["agent_chats"] == 17
+    monkeypatch.setattr("app.backup.MAX_BACKUP_BYTES", len(data) - 1)
+    with pytest.raises(BackupError):
+        create_backup(db)
+    with pytest.raises(BackupError):
+        restore_backup(db, data)
+    db.close()
+
+
+def test_backup_preserves_key_notes_and_legacy_default(tmp_path):
+    db = Database(tmp_path / "keys.db")
+    db.execute("INSERT INTO ssh_keys(name,key_type,fingerprint,private_key_enc,note) VALUES('a','k','f',?,'生产')", (b"k",))
+    data = create_backup(db)
+    restore_backup(db, data)
+    assert db.fetchone("SELECT note FROM ssh_keys")["note"] == "生产"
+    old = json.loads(data)
+    old["tables"]["ssh_keys"][0].pop("note")
+    restore_backup(db, json.dumps(old).encode())
+    assert db.fetchone("SELECT note FROM ssh_keys")["note"] == ""
+    db.close()
+
+
+@pytest.mark.parametrize("failure", ["abort", "disconnect", "short", "remote_short", "denied", "fallback"])
+def test_upload_failure_preserves_original(failure, monkeypatch):
+    registry, sftp = UploadRegistry(), MemorySftp()
+    path = "/remote/source.bin"
+    original = dict(sftp.files)
+    item = registry.create("ssh", sftp, path, 4, True)
+    registry.write(item.id, 0, b"new" if failure == "short" else b"data")
+    assert sftp.files[path] == original[path]
+    if failure == "abort":
+        registry.abort(item.id)
+    elif failure == "disconnect":
+        registry.close_for_session("ssh")
+    else:
+        if failure == "remote_short":
+            item.staged.file.truncate(1)
+        elif failure == "denied":
+            def deny(*args):
+                raise PermissionError("denied")
+            monkeypatch.setattr(sftp, "posix_rename", deny)
+            monkeypatch.setattr(sftp, "rename", lambda *_: pytest.fail("unexpected fallback"))
+        elif failure == "fallback":
+            monkeypatch.setattr(sftp, "posix_rename", None)
+            rename = sftp.rename
+            def fail_publish(source, target):
+                if source == item.staged.temporary:
+                    raise OSError("failed")
+                rename(source, target)
+            monkeypatch.setattr(sftp, "rename", fail_publish)
+        with pytest.raises((ValueError, OSError)):
+            registry.finish(item.id)
+    assert sftp.files == original
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_upload_commit_preserves_permissions_and_rechecks_target(fallback):
+    registry, sftp = UploadRegistry(), MemorySftp()
+    path = "/remote/source.bin"
+    if fallback:
+        sftp.posix_rename = None
+    sftp.chmod(path, 0o600)
+    item = registry.create("ssh", sftp, path, 3, True)
+    registry.write(item.id, 0, b"new")
+    registry.finish(item.id)
+    assert sftp.files == {path: b"new"}
+    assert sftp.stat(path).st_mode & 0o777 == 0o600
+    item = registry.create("ssh", sftp, "/new", 0, False)
+    sftp.files["/new"] = b"other"
+    with pytest.raises(FileExistsError):
+        registry.finish(item.id)
+    assert sftp.files == {path: b"new", "/new": b"other"}
+
+
+def test_chat_owner_isolated_and_reconnect_restores_context(monkeypatch, tmp_path):
+    db = Database(tmp_path / "chats.db")
+    monkeypatch.setattr(main_app, "db", db)
+    monkeypatch.setattr(main_app, "agents", AgentRegistry())
+    monkeypatch.setattr(main_app, "_schedule_agent_chat_title", lambda _: None)
+    def session(sid):
+        return SimpleNamespace(server_id=8 if sid == "saved" else None, host="b" if sid == "other" else "a",
+                               username="guest" if sid == "guest" else "root", port=2222 if sid == "port" else 22)
+    monkeypatch.setattr(main_app.sessions, "get", session)
+    history = [{"role": "user", "content": "hello"}]
+    main_app.agents.restore("first", history)
+    body = AgentChatSaveBody(chat_id="chat-temp", session_id="first", server_id=8, display=history)
+    main_app.save_agent_chat(body)
+    main_app.agents.clear("first")
+    assert main_app.list_agent_chats(server_id=8)["items"] == []
+    assert main_app.list_agent_chats(session_id="new")["items"][0]["id"] == body.chat_id
+    for sid in ("other", "guest", "port", "saved"):
+        assert main_app.list_agent_chats(session_id=sid)["items"] == []
+        with pytest.raises(HTTPException) as error:
+            main_app.restore_agent_chat(body.chat_id, AgentChatRestoreBody(session_id=sid))
+        assert error.value.status_code == 404
+        with pytest.raises(HTTPException) as error:
+            main_app.save_agent_chat(body.model_copy(update={"session_id": sid}))
+        assert error.value.status_code == 409
+        with pytest.raises(HTTPException) as error:
+            main_app.delete_agent_chat(body.chat_id, session_id=sid)
+        assert error.value.status_code == 404
+    main_app.restore_agent_chat(body.chat_id, AgentChatRestoreBody(session_id="new"))
+    assert main_app.agents.messages("new") == history
+    db.close()
+
+
+def test_upload_and_editor_routes_stage_and_validate(monkeypatch):
+    sftp = MemorySftp()
+    session = SimpleNamespace(sftp=sftp, sftp_lock=threading.RLock())
+    monkeypatch.setattr(main_app.sessions, "get", lambda _: session)
+    client = TestClient(main_app.app)
+    path = "/remote/source.bin"
+    form = {"session_id": "s", "path": "/remote"}
+    files = {"file": ("source.bin", b"upload")}
+    assert client.post("/api/sftp/upload", data=form, files=files).status_code == 409
+    assert sftp.files[path] == b"download-data"
+    form["overwrite"] = "true"
+    assert client.post("/api/sftp/upload", data=form, files=files).status_code == 200
+    assert sftp.files == {path: b"upload"}
+    edit = {"session_id": "s", "path": path, "content": "修改", "expected_mtime": 99}
+    assert client.put("/api/sftp/editor", json=edit).status_code == 409
+    assert sftp.files[path] == b"upload"
+    edit["expected_mtime"] = 100
+    assert client.put("/api/sftp/editor", json=edit).status_code == 200
+    assert sftp.files == {path: "修改".encode()}
+    sftp.modes[path] = stat.S_IFLNK | 0o777
+    assert client.post("/api/sftp/upload", data=form, files=files).status_code == 400
+    assert sftp.files == {path: "修改".encode()}
+
+
+def test_editor_detects_same_second_conflict_and_cleans_up_staging(monkeypatch):
+    sftp = MemorySftp()
+    session = SimpleNamespace(sftp=sftp, sftp_lock=threading.RLock())
+    monkeypatch.setattr(main_app.sessions, "get", lambda _: session)
+    client = TestClient(main_app.app)
+    path = "/remote/source.bin"
+    url = "/api/sftp/editor"
+    params = {"session_id": "s", "path": path}
+    original = client.get(url, params=params).json()
+    edit = dict(**params, content="mine", expected_mtime=original["mtime"], expected_sha256=original["sha256"])
+    sftp.files[path] = b"external-data"
+    assert len(sftp.files[path]) == original["size"]
+    assert client.put(url, json=edit).status_code == 409
+    assert sftp.files == {path: b"external-data"}
+    response = client.put(url, json={**edit, "force": True})
+    assert response.json()["sha256"] == client.get(url, params=params).json()["sha256"]
+    assert sftp.files == {path: b"mine"}
+    del sftp.files[path]
+    assert client.put(url, json=edit).status_code == 409
+    assert not sftp.files
+
+
+def test_agent_upload_rolls_back_on_unsupported_rename(monkeypatch, tmp_path):
+    sftp = MemorySftp()
+    session = SimpleNamespace(sftp=sftp, server_id=7, sftp_lock=threading.RLock())
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _: session)
+    workspace.execute("s", "workspace_write", {"path": "new", "content": "new"})
+    def unsupported(*_):
+        raise OSError("Operation unsupported")
+    monkeypatch.setattr(sftp, "posix_rename", unsupported)
+    def fail(source, destination):
+        if source.endswith(".tmp"):
+            raise OSError("failed")
+        MemorySftp.rename(sftp, source, destination)
+    monkeypatch.setattr(sftp, "rename", fail)
+    with pytest.raises(OSError, match="failed"):
+        workspace.sftp_transfer("s", "upload", "new", "/remote/source.bin", True)
+    assert sftp.files == {"/remote/source.bin": b"download-data"}

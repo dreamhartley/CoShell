@@ -23,7 +23,7 @@ def main() -> None:
     if args.web:
         import uvicorn
 
-        uvicorn.run("app.main:app", host="127.0.0.1", port=8765, reload=False)
+        uvicorn.run("app.main:app", host="127.0.0.1", port=8765, ws="websockets-sansio", reload=False)
         return
 
     from app.desktop import run_desktop

@@ -1,9 +1,24 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Iterable
+
+
+def clean_chat_context(raw: str) -> str:
+    """Strip obsolete runtime prompts without rewriting unrelated history."""
+    if not isinstance(raw, str) or '"system"' not in raw:
+        return raw
+    try:
+        entries = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw
+    if not isinstance(entries, list):
+        return raw
+    kept = [entry for entry in entries if not isinstance(entry, dict) or entry.get("role") != "system"]
+    return raw if len(kept) == len(entries) else json.dumps(kept, ensure_ascii=False, separators=(",", ":"))
 
 
 SCHEMA = """
@@ -134,6 +149,12 @@ class Database:
                 self._conn.execute("ALTER TABLE agent_chats DROP COLUMN model")
             except sqlite3.OperationalError:
                 pass  # 旧版 SQLite 不支持 DROP COLUMN 时保留空置列，代码已不再读写
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            for chat_id, raw in self._conn.execute("SELECT id, context FROM agent_chats"):
+                cleaned = clean_chat_context(raw)
+                if cleaned != raw:
+                    self._conn.execute("UPDATE agent_chats SET context=? WHERE id=?", (cleaned, chat_id))
+            self._conn.execute("PRAGMA user_version=1")
         self._conn.commit()
 
     def execute(self, sql: str, values: Iterable[Any] = ()) -> sqlite3.Cursor:

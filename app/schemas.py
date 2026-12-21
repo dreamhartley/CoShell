@@ -75,6 +75,7 @@ class EditorSaveBody(BaseModel):
     path: str
     content: str = Field(max_length=6 * 1024 * 1024)
     expected_mtime: int | None = None
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     force: bool = False
 
 
@@ -122,6 +123,7 @@ class AgentModelsBody(BaseModel):
 
 
 class AgentChatBody(BaseModel):
+    chat_id: str | None = Field(default=None, min_length=8, max_length=64)
     session_id: str
     message: str = Field(min_length=1, max_length=20000)
     terminal_context: str | None = Field(default=None, max_length=30000)
