@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .agent import AgentCancelled, AgentError, AgentRegistry, QUICK_FIX_SYSTEM_PROMPT, detect_context_window, list_models, openai_request, sidebar_context_status
 from .agent_attachments import Attachments, prepare_attachments
+from .agent_plan import latest_plan
 from .agent_permissions import AgentApprovalRegistry, classify_dangerous_command
 from .agent_tasks import AgentTask, TaskRegistry, TaskStopped
 from .agent_workspace import AgentWorkspace
@@ -780,7 +781,7 @@ def agent_status(session_id: str):
     except (ValueError, OSError) as exc:
         raise HTTPException(400, "无法读取主机工作区说明") from exc
     return sidebar_context_status(
-        agent_setting_row() or {}, agents.messages(session_id) or [], enabled_mcp_tools(), instructions
+        agent_setting_row() or {}, agents.messages(session_id, include_plan=True) or [], enabled_mcp_tools(), instructions
     )
 
 
@@ -849,7 +850,10 @@ async def sidebar_stream(body: AgentChatBody, attachments: Attachments | None = 
                 row = db.fetchone("SELECT display FROM agent_chats WHERE id=? AND server_id=?", (body.chat_id, owner))
                 previous = _chat_json_entries(row["display"]) if row else []
                 previous.append({"kind": "message", "role": "user", "text": display_text})
-            display = [*previous, {"kind": "message", "role": "assistant", "text": note}]
+            display = list(previous)
+            if run.plan:
+                display.append({"kind": "plan", "items": run.plan})
+            display.append({"kind": "message", "role": "assistant", "text": note})
             try:
                 store_agent_chat(body.chat_id, owner, display, messages)
             except HTTPException as exc:
@@ -1090,13 +1094,14 @@ def restore_agent_chat(chat_id: str, body: AgentChatRestoreBody):
                       (chat_id, chat_owner(body.session_id)))
     if not row:
         raise HTTPException(404, "历史会话不存在或已被删除")
-    agents.restore(body.session_id, _chat_json_entries(row["context"] or "[]"))
+    display = _chat_json_entries(row["display"] or "[]")
+    agents.restore(body.session_id, _chat_json_entries(row["context"] or "[]"), plan=latest_plan(display))
     # 历史上生成失败（标题仍为空）的会话在恢复时补一次生成机会
     _schedule_agent_chat_title(chat_id)
     return {
         "id": chat_id,
         "title": (row["title"] or "").strip() or _chat_display_preview(row["display"] or "[]"),
-        "display": _chat_json_entries(row["display"] or "[]"),
+        "display": display,
     }
 
 

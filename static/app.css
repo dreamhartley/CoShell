@@ -215,3 +215,13 @@ dialog::backdrop{background:#1b10238f;backdrop-filter:blur(4px)}
 .agent-command-option code{font:600 13px ui-monospace,monospace;color:var(--accent)}
 .agent-command-option span{flex:1;min-width:0;font-size:12px;color:var(--muted)}
 .agent-command-option kbd{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:5px;padding:1px 5px}
+.agent-plan{flex:none;min-width:0;border:1px solid var(--border);border-radius:12px;background:var(--panel2);font-size:12px}
+.agent-plan summary{padding:9px 12px;cursor:pointer;font-weight:600;font-variant-numeric:tabular-nums;user-select:none}
+.agent-plan summary::marker{color:var(--muted)}
+.agent-plan ol{margin:0;padding:0 12px 10px;list-style:none}
+.agent-plan li{display:grid;grid-template-columns:16px minmax(0,1fr);gap:6px;padding:3px 0;color:var(--muted);line-height:1.55;overflow-wrap:anywhere}
+.agent-plan li span:first-child{text-align:center;font-weight:700}
+.agent-plan .completed span:first-child{color:var(--good)}
+.agent-plan .current{color:var(--text);font-weight:600}
+.agent-plan .current span:first-child{color:var(--accent)}
+.agent-plan .blocked{color:var(--danger)}

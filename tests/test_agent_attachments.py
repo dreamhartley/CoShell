@@ -125,7 +125,7 @@ def test_sidebar_multipart_model_input_and_history(monkeypatch, tmp_path):
 
 
 def test_composer_uses_separate_attachment_endpoint_and_releases_preview():
-    source = Path("static/app.js").read_text(encoding="utf-8")
+    source = Path("static/js/attachments.js").read_text(encoding="utf-8")
     js = quickjs.Context()
     js.eval("""
         const tab={sessionId:'s'},activeTab=()=>tab,urls=[],requests=[],notices=[];
@@ -135,7 +135,7 @@ def test_composer_uses_separate_attachment_endpoint_and_releases_preview():
         function fetch(path,opts){requests.push([path,opts])}
     """)
     js.eval(source[source.index("function clearAgentFiles"):source.index("function renderAgentFiles")])
-    js.eval(source[source.index("function sendSidebarRequest"):source.index("async function runAgentChat(")])
+    js.eval(source[source.index("function sendSidebarRequest"):source.index("export {")])
     js.eval("""
         addAgentFiles(tab,[{name:'shot.png',size:9,type:'image/png'},{name:'log.txt',size:7,type:'text/plain'}]);
         sendSidebarRequest({message:'inspect'},tab.agentFiles);

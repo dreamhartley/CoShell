@@ -108,18 +108,31 @@ def test_sidebar_reconnect_after_command(target, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_schedule_agent_chat_title", lambda _: None)
     marker = "marker-" + secrets.token_hex(6)
     requests = []
+    initial = [{"step": "Write marker", "status": "in_progress"},
+               {"step": "Verify marker", "status": "pending"}]
+    finished = [{**item, "status": "completed"} for item in initial]
+
+    def tool(name, **arguments):
+        call = {"id": f"call-{len(requests)}", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(arguments)}}
+        return {"choices": [{"delta": {"tool_calls": [call]}}]}
 
     def stream(base, key, path, payload, **kwargs):
-        requests.append(payload["messages"])
+        requests.append(list(payload["messages"]))
         if len(requests) == 1:
-            command = f"printf x >> {marker} && cat {marker}"
-            call = {"id": "one", "type": "function", "function": {
-                "name": "execute_command", "arguments": json.dumps({"command": command})}}
-            yield {"choices": [{"delta": {"tool_calls": [call]}}]}
+            assert any(t["function"]["name"] == "update_plan" for t in payload["tools"])
+            yield tool("update_plan", plan=initial)
         elif len(requests) == 2:
+            yield tool("execute_command", command=f"printf x >> {marker} && cat {marker}")
+        elif len(requests) == 3:
             sessions.close(session.id)
             main.agents.clear(session.id)
             raise agent.AgentCancelled("disconnected")
+        elif len(requests) == 4:
+            yield tool("execute_command", command=f"cat {marker}")
+        elif len(requests) == 5:
+            assert json.loads(requests[-1][-1]["content"])["stdout"] == "x"
+            yield tool("update_plan", plan=finished)
         else:
             yield {"choices": [{"delta": {"content": "Recovered"}}]}
 
@@ -131,8 +144,11 @@ def test_sidebar_reconnect_after_command(target, monkeypatch, tmp_path):
     new = sessions.connect(config)
     restored = client.post(f"/api/agent/chats/{body['chat_id']}/restore", json={"session_id": new.id})
     assert restored.status_code == 200
+    assert [e["items"] for e in restored.json()["display"] if e["kind"] == "plan"] == [initial]
     body.update(session_id=new.id, message="continue")
-    assert "Recovered" in client.post("/api/agent/chat/stream", json=body).text
-    assert any(m["role"] == "tool" and json.loads(m["content"])["stdout"] == "x" for m in requests[-1])
+    events = [json.loads(line) for line in client.post("/api/agent/chat/stream", json=body).text.splitlines()]
+    assert any(e.get("message") == "Recovered" for e in events)
+    assert [e["items"] for e in events if e["type"] == "plan_update"] == [finished]
+    assert any(m["role"] == "tool" and json.loads(m["content"]).get("stdout") == "x" for m in requests[3])
     with new.sftp.open(marker, "rb") as remote:
         assert remote.read() == b"x"

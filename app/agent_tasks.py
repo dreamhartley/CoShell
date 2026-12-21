@@ -15,6 +15,7 @@ class AgentTask:
         self.rounds = self.requests = self.reported = self.estimated = 0
         self.completed = self.failed = 0
         self.tool = ""
+        self.plan = None  # Only the latest update made during this turn.
         self.include_usage = True
 
     def progress(self):
