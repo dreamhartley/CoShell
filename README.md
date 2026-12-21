@@ -5,11 +5,12 @@
 <h1 align="center">CoShell</h1>
 
 <p align="center">
-  <strong>本地优先的桌面 SSH / SFTP 工作台</strong>
+  <strong>在 SSH 终端，和 AI Agent 一起排障</strong>
 </p>
 
 <p align="center">
-  在一个应用中完成远程终端、文件管理、在线编辑和 AI 辅助运维。
+  输入 <code>/agent</code> 提问，Agent 会结合终端输出分析报错。<br>
+  你可以直接编辑远程文件，也可以让 Agent 执行命令。重启等高风险操作默认需你批准。
 </p>
 
 <p align="center">
@@ -18,21 +19,25 @@
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License">
 </p>
 
-CoShell 面向个人电脑和可信网络环境。应用默认仅监听本机地址，前端资源与搜索服务均随程序分发，无需浏览器、Docker 或外部 CDN。
-
 <p align="center">
-  <img src="assets/screenshots/coshell-main-interface.jpg" alt="CoShell 主界面">
+  <a href="assets/demo/coshell-demo.mp4?raw=1">
+    <img src="assets/demo/coshell-preview.webp" width="960" alt="CoShell 一分钟演示：切换主机查看负载，用快捷指令发现 502，结合日志让 Agent 列出修复步骤，通过 SFTP 备份并修改配置，批准重启后验证 200 OK，回看排障记录。">
+  </a>
+  <br>
+  <a href="assets/demo/coshell-demo.mp4?raw=1">和 Agent 一起排查 502 错误 · 1 分钟演示 · 1080p / 60 fps</a>
 </p>
+
+CoShell 是一款集成 AI Agent 的桌面 SSH / SFTP 客户端，适用于个人电脑和可信网络环境。应用默认仅监听本机地址，前端资源与搜索服务均随程序分发，无需浏览器、Docker 或外部 CDN。
 
 ## 功能
 
 | 模块 | 主要能力 |
 | --- | --- |
+| AI Agent | 终端报错分析、侧边栏任务清单、远程命令执行、风险审批、文件与 MCP 工具、OpenAI 兼容 API |
 | SSH 终端 | 多标签会话、断开恢复、标签管理、自适应终端尺寸 |
 | SFTP 文件管理 | 浏览、上传、下载、新建、移动、复制、重命名和递归删除 |
 | 在线编辑 | 语法高亮、自动缩进、括号匹配和临时文件校验保存 |
 | 连接与密钥 | 服务器配置、SSH 密钥复用、主机指纹校验、快捷命令与脚本 |
-| AI Agent | OpenAI 兼容 API、远程命令执行、风险审批、文件与 MCP 工具 |
 | 本地搜索 | 内置 SearXNG sidecar，支持聚合搜索与网页内容读取 |
 | 数据安全 | Argon2id 密钥派生、AES-GCM 加密、可选 Windows DPAPI 自动解锁 |
 | 应用更新 | 启动检查 GitHub Releases、手动检查、一键下载、安装和重启 |
