@@ -19,4 +19,4 @@ function uid(){ return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-
 
 function formatSize(n){if(n<1024)return `${n} B`;if(n<1048576)return `${(n/1024).toFixed(1)} KB`;return `${(n/1048576).toFixed(1)} MB`}
 
-export { $, $$, api, esc, formatSize, themedConfirm, themedInput, toast, uid };
+export { $, $$, api, esc, formatSize, themedChoice, themedConfirm, themedInput, toast, uid };

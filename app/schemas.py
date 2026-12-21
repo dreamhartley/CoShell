@@ -75,6 +75,7 @@ class EditorSaveBody(BaseModel):
     path: str
     content: str = Field(max_length=6 * 1024 * 1024)
     expected_mtime: int | None = None
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     force: bool = False
 
 

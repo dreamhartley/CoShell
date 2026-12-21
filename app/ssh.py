@@ -348,11 +348,29 @@ class RemoteWrite:
         except Exception:
             pass
 
-    def commit(self, size: int):
+    def write_chunk(self, data: bytes):
+        if not data:
+            return
+        # Paramiko flush() only flushes local buffering. A stat/list on this
+        # channel between chunks can consume replies still queued by SFTPFile.
+        # The final synchronous packet drains them before we release the lock.
+        tail = paramiko.SFTPFile.MAX_REQUEST_SIZE
+        if len(data) > tail:
+            self.file.write(data[:-tail])
+        self.file.set_pipelined(False)
+        try:
+            self.file.write(data[-tail:])
+            self.file.flush()
+        finally:
+            self.file.set_pipelined(True)
+
+    def commit(self, size: int, check_target: Callable | None = None):
         self.file.close()
         if self.sftp.stat(self.temporary).st_size != size:
             raise ValueError("远端文件大小校验失败")
         current = self._target()
+        if check_target is not None:
+            check_target(current)
         if current is None:
             # Standard SFTP rename rejects a destination created concurrently.
             self.sftp.rename(self.temporary, self.path)
@@ -384,14 +402,15 @@ class RemoteWrite:
             pass
 
 
-def write_remote_file(sftp: paramiko.SFTPClient, path: str, overwrite: bool, source, size: int | None = None):
+def write_remote_file(sftp: paramiko.SFTPClient, path: str, overwrite: bool, source, size: int | None = None,
+                      *, check_target: Callable | None = None):
     staged = RemoteWrite(sftp, path, overwrite)
     written = 0
     try:
         while chunk := source.read(256 * 1024):
             staged.file.write(chunk)
             written += len(chunk)
-        staged.commit(written if size is None else size)
+        staged.commit(written if size is None else size, check_target)
     except Exception:
         staged.abort()
         raise
@@ -431,8 +450,7 @@ class UploadRegistry:
                 raise ValueError(f"上传偏移不匹配，期望 {item.written}")
             if offset + len(chunk) > item.expected_size:
                 raise ValueError("上传内容超过声明大小")
-            item.staged.file.write(chunk)
-            item.staged.file.flush()
+            item.staged.write_chunk(chunk)
             item.written += len(chunk)
             item.updated_at = time.time()
             return item

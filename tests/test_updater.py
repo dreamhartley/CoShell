@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import zipfile
@@ -56,6 +57,19 @@ def test_latest_release_selects_packaged_windows_zip(monkeypatch):
     assert release.asset is not None
     assert release.asset.name == "CoShell-v0.6.1-windows-x64-portable.zip"
     assert updater.public_release_status(release)["update_available"] is True
+
+
+def test_download_checks_digest_even_when_size_matches(monkeypatch, tmp_path):
+    content = b"release archive"
+    asset = updater.ReleaseAsset("CoShell.zip", "https://example.test/archive", len(content),
+                                 "sha256:" + hashlib.sha256(content).hexdigest())
+    replies = iter([content, b"X" + content[1:]])
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda request, timeout: FakeResponse(next(replies)))
+    destination = tmp_path / asset.name
+    updater._download_asset(asset, destination)
+    assert destination.read_bytes() == content
+    with pytest.raises(updater.UpdateError, match="SHA-256"):
+        updater._download_asset(asset, destination)
 
 
 def test_release_asset_selection_rejects_other_platforms():

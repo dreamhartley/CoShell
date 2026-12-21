@@ -77,12 +77,21 @@ $('#agent-chat-input').onkeydown=e=>{
   }
   if(e.key==='Escape'&&!$('#agent-status').hidden){e.preventDefault();hideAgentStatus();return}
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#agent-chat-form').requestSubmit()}};
-function showAgentComposerMenu(event){const input=$('#agent-chat-input');if(input.disabled){event.preventDefault();return}const start=input.selectionStart,end=input.selectionEnd,selected=start!==end?input.value.slice(start,end):'';showContextMenu(event,[
-  {label:'剪切',disabled:!selected,run:async()=>{await writeClipboard(selected);input.setRangeText('');input.focus();updateCommandMenu()}},
+function showAgentComposerMenu(event){const tab=activeTab(),input=$('#agent-chat-input');if(input.disabled){event.preventDefault();return}const start=input.selectionStart,end=input.selectionEnd,selected=start!==end?input.value.slice(start,end):'';showContextMenu(event,[
+  {label:'剪切',disabled:!selected,run:async()=>{await writeClipboard(selected);if(activeTab()!==tab)return;input.setRangeText('');input.focus();updateCommandMenu()}},
   {label:'复制',disabled:!selected,run:async()=>{await writeClipboard(selected);toast('已复制');input.focus()}},
-  {label:'粘贴',run:async()=>{const text=await readClipboard();if(text)input.setRangeText(text,input.selectionStart,input.selectionEnd,'end');input.focus();updateCommandMenu()}},
+  {label:'粘贴',run:async()=>{const text=await readClipboard();if(activeTab()!==tab)return;if(text)input.setRangeText(text,input.selectionStart,input.selectionEnd,'end');input.focus();updateCommandMenu()}},
   null,
   {label:'全选',run:()=>{input.select();input.focus()}},
   {label:'清空',disabled:!input.value,run:()=>{input.value='';input.focus();closeCommandMenu()}}
 ])}
 $('#agent-chat-input').addEventListener('contextmenu',showAgentComposerMenu);
+
+function switchAgentDraft(previous, next) {
+  if (previous === next) return;
+  closeCommandMenu();
+  if (previous) previous.agentDraft = commandInput.value;
+  commandInput.value = next?.agentDraft || '';
+}
+
+export { switchAgentDraft };

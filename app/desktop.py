@@ -311,6 +311,7 @@ def run_desktop() -> None:
         "app.main:app",
         host="127.0.0.1",
         port=port,
+        ws="websockets-sansio",
         log_level="warning",
         access_log=False,
     )

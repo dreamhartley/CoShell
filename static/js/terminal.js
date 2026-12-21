@@ -11,6 +11,7 @@ import { resumeAgentChat } from './agent-history.js';
 import { clearAgentFiles } from './attachments.js';
 import { currentTheme, terminalThemeFor } from './theme.js';
 import { createHostManager } from './hosts.js';
+import { switchAgentDraft } from './commands.js';
 import { loadSftp } from './sftp.js';
 
 const {loadServers, hideHostManager} = createHostManager({newTerminal, openConnect, connectTab, openVault});
@@ -72,9 +73,11 @@ function newTerminal(tabData={}){
 function activateTab(id){
   if(id)hideHostManager();
   state.tabs.forEach(tab=>{if(tab.id!==id)hideTerminalAgentAutocomplete(tab)});
+  const previous = activeTab();
   state.activeId=id; $$('.terminal-host').forEach(x=>x.classList.toggle('active',x.dataset.id===id));
   $$('.terminal-tab').forEach(x=>x.classList.toggle('active',x.dataset.id===id));
   $('#welcome').classList.toggle('hidden',!!id); const tab=activeTab();
+  switchAgentDraft(previous, tab);
   if(tab){scheduleTerminalFit(tab,true);if(tab.agentBuffer==='/agent ')requestAnimationFrame(()=>showTerminalAgentAutocomplete(tab));$('#sftp-path').value=tab.last_path||'.'; loadSftp();}
   renderAgentChat();
   loadSystemInfo();
@@ -92,7 +95,9 @@ async function closeTab(tab){
   clearAgentFiles(tab);
   if(tab.agentProcessTimer)clearInterval(tab.agentProcessTimer);tab.agentAbortController?.abort();tab.quickAgentAbort?.abort();
   if(tab.ws?.readyState===WebSocket.OPEN){tab.ws.send(JSON.stringify({type:'close'}));tab.ws.close()}
-  tab.term.dispose();tab.host.remove();const i=state.tabs.indexOf(tab);state.tabs.splice(i,1);if(state.activeId===tab.id)state.activeId=state.tabs[Math.max(0,i-1)]?.id||null;renderTabs();activateTab(state.activeId);saveTabs();
+  tab.term.dispose();tab.host.remove();const i=state.tabs.indexOf(tab);state.tabs.splice(i,1);
+  const nextId = state.activeId === tab.id ? state.tabs[Math.max(0,i-1)]?.id || null : state.activeId;
+  renderTabs();activateTab(nextId);saveTabs();
 }
 function updateCount(){const n=state.tabs.filter(t=>t.status==='connected').length;$('#connection-count').textContent=`${n} 个连接`;const desktop=window.pywebview?.api;if(desktop?.set_active_connections)Promise.resolve(desktop.set_active_connections(n)).catch(()=>{})}
 

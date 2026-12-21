@@ -121,6 +121,13 @@ def test_sidebar_multipart_model_input_and_history(monkeypatch, tmp_path):
     assert all("shot.png" in value and "secret-in-file" not in value and "base64," not in value for value in row.values())
     assert client.post("/api/agent/chat/stream", json={**body, "message": "follow up"}).status_code == 200
     assert "secret-in-file" not in str(requests[-1]) and "base64," not in str(requests[-1])
+
+    def no_vision(*args, **kwargs):
+        raise agent.AgentError("image unsupported", 400)
+
+    monkeypatch.setattr(agent, "openai_stream_request", no_vision)
+    response = client.post("/api/agent/chat/stream/attachments", data={"payload": json.dumps(body)}, files=files)
+    assert '"type": "error"' in response.text and "视觉输入" in response.text
     db.close()
 
 

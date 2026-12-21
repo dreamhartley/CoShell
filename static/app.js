@@ -8,7 +8,6 @@ import {
   loadServers
 } from './js/terminal.js';
 import { loadShortcuts } from './js/shortcuts.js';
-import './js/commands.js';
 
 const WELCOME_GREETINGS=[
   {start:0,messages:['夜深了。终端可以继续连着，人不用，有情况我盯着。','凌晨了。如果你还醒着，那我就陪你一起加班一会儿。']},

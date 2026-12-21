@@ -201,15 +201,19 @@ def create_server(body: ServerBody):
 
 
 @app.put("/api/servers/{server_id}")
-def update_server(server_id: int, body: ServerBody):
+def update_server(server_id: int, body: ServerBody, reuse_context: bool = False):
     old = db.fetchone("SELECT * FROM servers WHERE id=?", (server_id,))
     if not old:
         raise HTTPException(404, "服务器不存在")
-    connection_info_changed = (
-        old["host"].strip() != body.host.strip()
+    identity_changed = (
+        old["host"].strip().lower() != body.host.strip().lower()
         or int(old["port"]) != body.port
         or old["username"].strip() != body.username.strip()
-        or old["auth_type"] != body.auth_type
+    )
+    if identity_changed and not reuse_context:
+        raise HTTPException(409, "连接目标已变化，请另存为新主机或确认沿用原主机的凭据、会话和工作区")
+    connection_info_changed = (
+        identity_changed or old["auth_type"] != body.auth_type
         or old.get("ssh_key_id") != body.ssh_key_id
         or body.password is not None
         or body.private_key is not None
@@ -1601,6 +1605,23 @@ def sftp_download_progress(session_id: str | None = None):
     return {"tasks": downloads.list(session_id)}
 
 
+EDITOR_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _editor_bytes(sftp, path, size):
+    if size > EDITOR_MAX_BYTES:
+        raise HTTPException(413, "在线编辑器仅支持不超过 5 MiB 的文本文件")
+    with sftp.open(path, "rb") as remote:
+        try:
+            remote.prefetch(size, TRANSFER_PREFETCH_REQUESTS)
+        except (AttributeError, OSError, paramiko.SSHException):
+            pass
+        data = remote.read(size + 1)
+    if len(data) != size:
+        raise HTTPException(409, "读取期间文件发生变化，请重新载入")
+    return data
+
+
 @app.get("/api/sftp/editor")
 def editor_read(session_id: str, path: str):
     path = clean_remote_path(path)
@@ -1609,23 +1630,15 @@ def editor_read(session_id: str, path: str):
             info = sftp.stat(path)
             if stat.S_ISDIR(info.st_mode):
                 raise HTTPException(400, "目录不能在文件编辑器中打开")
-            if info.st_size > 5 * 1024 * 1024:
-                raise HTTPException(413, "在线编辑器仅支持不超过 5 MiB 的文本文件")
-            with sftp.open(path, "rb") as remote:
-                # read() 全量读取内部按 8 KiB 串行请求，高延迟链路慢一个
-                # 数量级；prefetch 并发预取后再从缓冲顺序读出。
-                try:
-                    remote.prefetch(info.st_size, TRANSFER_PREFETCH_REQUESTS)
-                except Exception:
-                    pass
-                data = remote.read()
+            data = _editor_bytes(sftp, path, info.st_size)
         if b"\x00" in data:
             raise HTTPException(415, "检测到二进制内容，无法作为文本编辑")
         try:
             content = data.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise HTTPException(415, "文件不是 UTF-8 文本，暂不支持在线编辑") from exc
-        return {"path": path, "name": posixpath.basename(path), "content": content, "mtime": int(info.st_mtime), "size": info.st_size}
+        return {"path": path, "name": posixpath.basename(path), "content": content, "mtime": int(info.st_mtime),
+                "size": info.st_size, "sha256": hashlib.sha256(data).hexdigest()}
     except HTTPException:
         raise
     except OSError as exc:
@@ -1639,13 +1652,23 @@ def editor_save(body: EditorSaveBody):
         raise HTTPException(400, "文本中不能包含 NUL 字符")
     try:
         with sftp_guard(body.session_id, timeout=SFTP_STREAM_TIMEOUT) as sftp:
-            current = sftp.stat(path)
-            if body.expected_mtime is not None and int(current.st_mtime) != body.expected_mtime and not body.force:
-                raise HTTPException(409, "远端文件已被其他程序修改，请重新载入或确认覆盖")
+            def check_target(current):
+                if current is None:
+                    raise HTTPException(409, "远端文件已被删除，请检查远端目录")
+                if body.force:
+                    return
+                # Check after staging. SFTP mtimes have only second precision.
+                changed = body.expected_mtime is not None and int(current.st_mtime) != body.expected_mtime
+                if body.expected_sha256 and not changed:
+                    original = _editor_bytes(sftp, path, current.st_size)
+                    changed = hashlib.sha256(original).hexdigest() != body.expected_sha256
+                if changed:
+                    raise HTTPException(409, "远端文件已被其他程序修改，请重新载入或确认覆盖")
+
             data = body.content.encode("utf-8")
-            write_remote_file(sftp, path, True, io.BytesIO(data), len(data))
+            write_remote_file(sftp, path, True, io.BytesIO(data), len(data), check_target=check_target)
             saved = sftp.stat(path)
-        return {"ok": True, "mtime": int(saved.st_mtime), "size": saved.st_size}
+        return {"ok": True, "mtime": int(saved.st_mtime), "size": saved.st_size, "sha256": hashlib.sha256(data).hexdigest()}
     except HTTPException:
         raise
     except (OSError, ValueError) as exc:
@@ -1768,10 +1791,13 @@ async def terminal_socket(ws: WebSocket):
 
         input_task = asyncio.create_task(receive_input())
         try:
-            await asyncio.wait((output_task, input_task), return_when=asyncio.FIRST_COMPLETED)
+            finished, _ = await asyncio.wait((output_task, input_task), return_when=asyncio.FIRST_COMPLETED)
+            for completed in finished:
+                completed.result()
         finally:
             output_task.cancel()
             input_task.cancel()
+            await asyncio.gather(output_task, input_task, return_exceptions=True)
     except WebSocketDisconnect:
         pass
     except (VaultError, paramiko.AuthenticationException, ValueError, OSError) as exc:

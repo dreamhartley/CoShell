@@ -1,4 +1,4 @@
-import { $, $$, api, toast, themedConfirm, esc } from './core.js';
+import { $, $$, api, toast, themedChoice, themedConfirm, esc } from './core.js';
 import { state } from './state.js';
 import { closeContextMenu, showContextMenu } from './menus.js';
 import { openEditor } from './forms.js';
@@ -80,7 +80,19 @@ function createHostManager({newTerminal, openConnect, connectTab, openVault}) {
     ['name','名称',s.name],['host','主机',s.host],['port','端口',s.port,'number'],['username','用户名',s.username],['auth_type','认证方式',s.auth_type,'select'],['ssh_key_id','密码库密钥',s.ssh_key_id||'','sshkey'],['password','新密码（留空保持不变）','', 'password'],['private_key','新私钥（留空保持不变）','','textarea'],['passphrase','新私钥口令（留空保持不变）','','password'],['note','备注',s.note,'textarea']
     ],async d=>{
       const usesKey=d.auth_type==='private_key';
-      await api(`/api/servers/${s.id}`,{method:'PUT',body:JSON.stringify({
+      const changed = d.host.trim().toLowerCase() !== s.host.trim().toLowerCase()
+        || Number(d.port) !== s.port || d.username.trim() !== s.username.trim();
+      let target = `/api/servers/${s.id}`;
+      if (changed) {
+        const choice = await themedChoice(
+          `${s.username}@${s.host}:${s.port} → ${d.username}@${d.host}:${d.port}\n另存时保留原主机，不复制留空的密码或私钥。更新原主机会沿用已保存的凭据、Agent 会话和工作区。`,
+          [{label:'另存为新主机', value:'new'}, {label:'更新原主机并沿用', value:'reuse'}],
+          '连接目标已变化'
+        );
+        if (!choice) return false;
+        target = choice === 'new' ? '/api/servers' : target + '?reuse_context=true';
+      }
+      await api(target,{method:target === '/api/servers' ? 'POST' : 'PUT',body:JSON.stringify({
         ...d,
         port:Number(d.port),
         ssh_key_id:usesKey&&d.ssh_key_id?Number(d.ssh_key_id):null,
@@ -88,7 +100,7 @@ function createHostManager({newTerminal, openConnect, connectTab, openVault}) {
         private_key:usesKey&&d.private_key?d.private_key:null,
         passphrase:usesKey&&d.passphrase?d.passphrase:null,
       })});
-      loadServers();
+      await loadServers();
     });
     const form=$('#editor-form');
     form.elements.auth_type.addEventListener('change',()=>updateServerEditorAuthFields(form));

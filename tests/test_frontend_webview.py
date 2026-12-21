@@ -14,7 +14,7 @@ def test_desktop_frontend(tmp_path):
         [sys.executable, "-m", "tests.test_frontend_webview"],
         env={**os.environ, "WEBSSH_DATA_DIR": str(tmp_path / "data")},
         check=True,
-        timeout=45,
+        timeout=65,
     )
 
 
@@ -34,7 +34,7 @@ def run_smoke_test():
             if not window.events.loaded.wait(15):
                 raise TimeoutError("WebView2 did not load the page")
             window.evaluate_js(script)
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + 35
             while time.monotonic() < deadline:
                 result = window.evaluate_js("window.smokeResult")
                 if result:

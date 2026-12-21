@@ -1667,13 +1667,42 @@ def test_server_address_change_resets_cached_os_icon(monkeypatch, tmp_path):
     assert database.fetchone("SELECT os_type FROM servers WHERE id=?", (server_id,))["os_type"] == "ubuntu"
 
     access_changed = ServerBody(name="renamed", host="old.example.test", port=22, username="admin", note="updated")
-    assert main_app.update_server(server_id, access_changed)["os_type"] == "default"
+    assert main_app.update_server(server_id, access_changed, reuse_context=True)["os_type"] == "default"
 
     database.execute("UPDATE servers SET os_type='ubuntu' WHERE id=?", (server_id,))
     moved = ServerBody(name="renamed", host="new.example.test", port=2222, username="admin", note="updated")
-    result = main_app.update_server(server_id, moved)
+    result = main_app.update_server(server_id, moved, reuse_context=True)
     assert result["os_type"] == "default"
     assert database.fetchone("SELECT os_type FROM servers WHERE id=?", (server_id,))["os_type"] == "default"
+    database.close()
+
+
+@pytest.mark.parametrize("change", [{"host":"new.test"}, {"port":2222}, {"username":"other"}])
+def test_changed_target_needs_explicit_reuse_or_independent_record(monkeypatch, tmp_path, change):
+    from app.agent_workspace import AgentWorkspace
+
+    database = Database(tmp_path / "hosts.db")
+    monkeypatch.setattr(main_app, "db", database)
+    monkeypatch.setattr(main_app, "vault", Vault(database))
+    workspace = AgentWorkspace(tmp_path / "workspace", lambda _: None)
+    monkeypatch.setattr(main_app, "agent_workspace", workspace)
+    client = TestClient(main_app.app)
+    original = dict(name="old", host="old.test", username="user", port=22)
+    host_id = client.post("/api/servers", json=original).json()["id"]
+    workspace.server_root(host_id).mkdir()
+    note = workspace.server_root(host_id) / "AGENTS.md"
+    note.write_text("old notes", encoding="utf8")
+    main_app.store_agent_chat("old-chat", host_id, [], [])
+    updated = {**original, **change}
+    url = f"/api/servers/{host_id}"
+    assert client.put(url, json=updated).status_code == 409
+    assert database.fetchone("SELECT host,username,port,name FROM servers WHERE id=?", (host_id,)) == original
+    new_id = client.post("/api/servers", json=updated).json()["id"]
+    assert new_id != host_id and not workspace.server_workspace_exists(new_id)
+    assert not client.get(f"/api/agent/chats?server_id={new_id}").json()["items"]
+    assert client.put(url + "?reuse_context=true", json=updated).status_code == 200
+    assert note.read_text(encoding="utf8") == "old notes"
+    assert client.get(f"/api/agent/chats?server_id={host_id}").json()["items"][0]["id"] == "old-chat"
     database.close()
 
 
@@ -2062,6 +2091,28 @@ def test_upload_and_editor_routes_stage_and_validate(monkeypatch):
     sftp.modes[path] = stat.S_IFLNK | 0o777
     assert client.post("/api/sftp/upload", data=form, files=files).status_code == 400
     assert sftp.files == {path: "修改".encode()}
+
+
+def test_editor_detects_same_second_conflict_and_cleans_up_staging(monkeypatch):
+    sftp = MemorySftp()
+    session = SimpleNamespace(sftp=sftp, sftp_lock=threading.RLock())
+    monkeypatch.setattr(main_app.sessions, "get", lambda _: session)
+    client = TestClient(main_app.app)
+    path = "/remote/source.bin"
+    url = "/api/sftp/editor"
+    params = {"session_id": "s", "path": path}
+    original = client.get(url, params=params).json()
+    edit = dict(**params, content="mine", expected_mtime=original["mtime"], expected_sha256=original["sha256"])
+    sftp.files[path] = b"external-data"
+    assert len(sftp.files[path]) == original["size"]
+    assert client.put(url, json=edit).status_code == 409
+    assert sftp.files == {path: b"external-data"}
+    response = client.put(url, json={**edit, "force": True})
+    assert response.json()["sha256"] == client.get(url, params=params).json()["sha256"]
+    assert sftp.files == {path: b"mine"}
+    del sftp.files[path]
+    assert client.put(url, json=edit).status_code == 409
+    assert not sftp.files
 
 
 def test_agent_upload_rolls_back_on_unsupported_rename(monkeypatch, tmp_path):

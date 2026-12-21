@@ -102,6 +102,7 @@ async function runAgentChat(tab,message){
       tab.agentChat=tab.agentChat.filter(item=>item!==entry&&item!==tab.agentProcess);
       tab.agentFiles=files;tab.agentPendingContext=pendingContext;
       if(activeTab()===tab)$('#agent-chat-input').value=message;
+      else tab.agentDraft=message;
       toast(err.message,true)
     }else if(err.name==='AbortError'){
       agentEntry(tab,{kind:'message',role:'assistant',text:'任务已停止'})
