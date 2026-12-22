@@ -1,30 +1,21 @@
-<p align="center">
-  <img src="assets/app-icon.png" width="160" alt="CoShell 图标">
-</p>
+![CoShell 浅色主界面。左侧 AI Agent 完成五步部署并返回访问地址，右侧 SSH 终端显示 IT-Tools 已启动，首页返回 200 OK。](assets/demo/coshell-cover.png)
 
-<h1 align="center">CoShell</h1>
+## 60 秒看 CoShell 部署 IT-Tools
 
-<p align="center">
-  <strong>在 SSH 终端，和 AI Agent 一起排障</strong>
-</p>
+https://github.com/user-attachments/assets/8f046071-7c85-4507-b963-9e7fdf881c97
 
-<p align="center">
-  输入 <code>/agent</code> 提问，Agent 会结合终端输出分析报错。<br>
-  你可以直接编辑远程文件，也可以让 Agent 执行命令。重启等高风险操作默认需你批准。
-</p>
+[下载原画质视频（1080p · 60 fps）](assets/demo/coshell-demo.mp4?raw=1)
+
+「在这台内网服务器上部署 IT-Tools，给我访问地址。」
+
+Agent 查阅 [IT-Tools 官方仓库](https://github.com/CorentinTh/it-tools#self-host)的部署说明，确认镜像支持服务器的 ARM64 架构。发现 8080 已被占用，它改用 8081，通过 SFTP 上传 Compose 配置并启动容器。确认首页返回 `200 OK` 后，Agent 发回访问地址。
+
+> 演示使用模拟服务器，片尾操作画面来自 [IT-Tools 官网](https://it-tools.tech/)。
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white" alt="Windows">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License">
-</p>
-
-<p align="center">
-  <a href="assets/demo/coshell-demo.mp4?raw=1">
-    <img src="assets/demo/coshell-preview.webp" width="960" alt="CoShell 一分钟演示：切换主机查看负载，用快捷指令发现 502，结合日志让 Agent 列出修复步骤，通过 SFTP 备份并修改配置，批准重启后验证 200 OK，回看排障记录。">
-  </a>
-  <br>
-  <a href="assets/demo/coshell-demo.mp4?raw=1">和 Agent 一起排查 502 错误 · 1 分钟演示 · 1080p / 60 fps</a>
 </p>
 
 CoShell 是一款集成 AI Agent 的桌面 SSH / SFTP 客户端，适用于个人电脑和可信网络环境。应用默认仅监听本机地址，前端资源与搜索服务均随程序分发，无需浏览器、Docker 或外部 CDN。
@@ -33,7 +24,7 @@ CoShell 是一款集成 AI Agent 的桌面 SSH / SFTP 客户端，适用于个�
 
 | 模块 | 主要能力 |
 | --- | --- |
-| AI Agent | 终端报错分析、侧边栏任务清单、远程命令执行、风险审批、文件与 MCP 工具、OpenAI 兼容 API |
+| AI Agent | 项目部署、终端排障、任务清单、远程命令执行、风险审批、文件与 MCP 工具、OpenAI 兼容 API |
 | SSH 终端 | 多标签会话、断开恢复、标签管理、自适应终端尺寸 |
 | SFTP 文件管理 | 浏览、上传、下载、新建、移动、复制、重命名和递归删除 |
 | 在线编辑 | 语法高亮、自动缩进、括号匹配和临时文件校验保存 |
